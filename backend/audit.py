@@ -3,9 +3,11 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -83,7 +85,38 @@ ADMIN_SESSION_TTL = 8 * 3600
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"}
 
 
+LOGIN_MAX_FAILS = 10
+LOGIN_WINDOW = 15 * 60
+LOGIN_MAX_KEYS = 10000
+
+
 def install_admin(app, store):
+    # Per-process counters (the service runs several workers, so the effective
+    # ceiling is LOGIN_MAX_FAILS x workers). No global lock: one counter per IP.
+    fails, fails_lock = {}, threading.Lock()
+
+    def client_ip(request):
+        # Caddy puts a single value (the real visitor IP) in X-Forwarded-For.
+        last = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+        return last or (request.client.host if request.client else "unknown")
+
+    def recent_fails(ip, now):
+        hits = [t for t in fails.get(ip, []) if now - t < LOGIN_WINDOW]
+        if hits:
+            fails[ip] = hits
+        else:
+            fails.pop(ip, None)
+        return hits
+
+    def record_fail(ip):
+        now = time.time()
+        with fails_lock:
+            if len(fails) >= LOGIN_MAX_KEYS:
+                for key in list(fails):
+                    recent_fails(key, now)
+                if len(fails) >= LOGIN_MAX_KEYS:
+                    fails.pop(next(iter(fails)))
+            fails.setdefault(ip, []).append(now)
     username = os.environ.get("ADMIN_USERNAME", "")
     password = os.environ.get("ADMIN_PASSWORD", "")
     if not username or not password:
@@ -116,11 +149,17 @@ def install_admin(app, store):
         if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
             raise HTTPException(403, "Origine de la requête refusée.", headers=ADMIN_HEADERS)
 
-    def login_form(error=False):
+    def login_form(error=False, blocked_for=0):
         html = (templates / "login.html").read_text(encoding="utf-8")
-        message = '<p class="login-error" role="alert">Utilisateur ou mot de passe incorrect.</p>' if error else ""
-        return HTMLResponse(html.replace("<!-- LOGIN_ERROR -->", message),
-                            status_code=401 if error else 200, headers=ADMIN_HEADERS)
+        text = ("Utilisateur ou mot de passe incorrect." if error else "")
+        headers = ADMIN_HEADERS
+        status = 401 if error else 200
+        if blocked_for:
+            text = f"Trop de tentatives, réessayez dans {max(1, math.ceil(blocked_for / 60))} min."
+            headers = {**ADMIN_HEADERS, "Retry-After": str(blocked_for)}
+            status = 429
+        message = f'<p class="login-error" role="alert">{text}</p>' if text else ""
+        return HTMLResponse(html.replace("<!-- LOGIN_ERROR -->", message), status_code=status, headers=headers)
 
     @app.get("/admin/login", include_in_schema=False)
     def login_page(request: Request):
@@ -132,10 +171,18 @@ def install_admin(app, store):
     def login(request: Request, user: str = Form("", max_length=256),
               secret: str = Form("", max_length=1024)):
         check_origin(request)
+        ip = client_ip(request)
+        with fails_lock:
+            hits = recent_fails(ip, time.time())
+            if len(hits) >= LOGIN_MAX_FAILS:
+                return login_form(blocked_for=max(1, math.ceil(hits[0] + LOGIN_WINDOW - time.time())))
         valid_user = secrets.compare_digest(user.encode(), username.encode())
         valid_password = secrets.compare_digest(secret.encode(), password.encode())
         if not (valid_user & valid_password):
+            record_fail(ip)
             return login_form(error=True)
+        with fails_lock:
+            fails.pop(ip, None)
         token = secrets.token_urlsafe(32)
         with store.connect() as db:
             db.execute("DELETE FROM admin_sessions WHERE expires<=? OR token_hash=?",
