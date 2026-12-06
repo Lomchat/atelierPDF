@@ -307,6 +307,17 @@ def test_chunked_upload_resend_loss_and_finish(client):
     # Successful chunks stay out of the log; the refused ones are in it.
     assert 'upload_start' in events and 'upload' in events
     assert all(r['status'] >= 400 for r in records if r['event'] == 'upload_chunk')
+
+    # Re-apply: the revision (carried by the image URLs) moves, and renders are
+    # private. Otherwise the browser or Cloudflare showed the previous apply.
+    page = f'/api/lots/{sid}/documents/d1/page/0.png'
+    before = client.get(page, params={'v': 'after', 'dpi': 72}).content
+    rules['finders'][0]['replace'] = '2027'
+    second = client.post(f'/api/lots/{sid}/apply', json=rules).json()
+    assert [d['rev'] for d in second['docs']] == [2, 2]
+    assert client.get(page, params={'v': 'after', 'dpi': 72}).content != before
+    diff = client.get(f'/api/lots/{sid}/documents/d1/diff/0.png', params={'dpi': 72})
+    assert diff.headers['cache-control'].startswith('private')
     assert client.delete(f'/api/lots/{sid}').status_code == 200
 
 

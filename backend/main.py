@@ -118,13 +118,17 @@ class Doc:
     last_outcome: Optional[dict] = None
     has_output: bool = False
     error: Optional[str] = None
+    # Bumped on every apply. The client puts it in the "after" and diff image
+    # URLs: without it the browser (and Cloudflare, for anything ending in
+    # .png) keeps serving the render of the previous apply.
+    rev: int = 0
 
     def to_dict(self) -> dict:
         return {
             "id": self.did, "filename": self.filename, "size": self.size,
             "pages": self.pages, "analysis": self.analysis,
             "last_outcome": self.last_outcome, "has_output": self.has_output,
-            "error": self.error,
+            "error": self.error, "rev": self.rev,
         }
 
 
@@ -168,7 +172,11 @@ class Lot:
         return os.path.join(self.doc_dir(did), "edited.pdf")
 
     def render_path(self, did: str, version: str, page: int, dpi: int) -> str:
-        return os.path.join(self.doc_dir(did), "r_%s_%d_%d.png" % (version, page, dpi))
+        # The revision is part of the "after" name: a render started while an
+        # apply was rewriting edited.pdf lands under the old revision and can
+        # never be served for the new one.
+        tag = "after%d" % self.doc(did).rev if version == "after" else version
+        return os.path.join(self.doc_dir(did), "r_%s_%d_%d.png" % (tag, page, dpi))
 
     # -- access ----------------------------------------------------------
 
@@ -233,7 +241,8 @@ class Lot:
                 did=x["id"], filename=x.get("filename", "document.pdf"),
                 size=int(x.get("size", 0)), pages=int(x.get("pages", 0)),
                 analysis=x.get("analysis"), last_outcome=x.get("last_outcome"),
-                has_output=bool(x.get("has_output")), error=x.get("error")))
+                has_output=bool(x.get("has_output")), error=x.get("error"),
+                rev=int(x.get("rev", 0))))
         return lot
 
     def to_dict(self) -> dict:
@@ -949,9 +958,13 @@ async def apply_lot(request: Request, sid: str, req: EditRequest) -> JSONRespons
     async def one(doc: Doc) -> dict:
         raw = lot.read(doc.did, "before")
         outcome = await _run(process, raw, **_process_args(lot, doc, req, False))
+        doc.rev += 1
         if outcome.pdf_bytes and outcome.applied:
-            with open(lot.edited(doc.did), "wb") as fh:
+            # Atomic: the other worker may be rendering the previous version.
+            tmp = lot.edited(doc.did) + ".tmp"
+            with open(tmp, "wb") as fh:
                 fh.write(outcome.pdf_bytes)
+            os.replace(tmp, lot.edited(doc.did))
             doc.has_output = True
         else:
             # No replacement: we do not manufacture a useless duplicate.
@@ -964,12 +977,12 @@ async def apply_lot(request: Request, sid: str, req: EditRequest) -> JSONRespons
         doc.last_outcome["output_size"] = len(outcome.pdf_bytes or b"")
 
         for name in os.listdir(lot.doc_dir(doc.did)):
-            if name.startswith("r_after_") or name.startswith("r_diff_"):
+            if name.startswith("r_after") or name.startswith("r_diff_"):
                 try:
                     os.remove(os.path.join(lot.doc_dir(doc.did), name))
                 except OSError:
                     pass
-        return {"id": doc.did, "outcome": doc.last_outcome}
+        return {"id": doc.did, "outcome": doc.last_outcome, "rev": doc.rev}
 
     out = await _for_each_doc(lot, req, one)
     lot.save()
@@ -1042,7 +1055,10 @@ async def diff_png(sid: str, did: str, page: int, dpi: int = 130) -> Response:
             before.close()
             after.close()
 
-    return Response(await _run(render), media_type="image/png")
+    # Without this header Cloudflare caches the image at its edge (.png
+    # extension) and serves the previous apply's diff.
+    return Response(await _run(render), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=600"})
 
 
 @app.get("/api/lots/{sid}/documents/{did}/download")
@@ -1192,8 +1208,21 @@ async def upload_font(request: Request, sid: str, file: UploadFile = File(...),
 
 install_public_api(app, sys.modules[__name__])
 
+class _Frontend(StaticFiles):
+    """
+    No build step, no hashed file names: without this header Cloudflare keeps
+    app.js at its edge (MISS then HIT) and a fix reaches users hours later.
+    `no-cache` = revalidate every time, a 304 when nothing changed.
+    """
+
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if os.path.isdir(FRONTEND_DIR):
-    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    app.mount("/", _Frontend(directory=FRONTEND_DIR, html=True), name="frontend")
 else:  # pragma: no cover
     @app.get("/")
     async def _placeholder() -> PlainTextResponse:

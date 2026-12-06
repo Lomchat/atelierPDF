@@ -254,13 +254,17 @@ POST   /api/lots/{id}/scan                           rules → matches per docum
 POST   /api/lots/{id}/simulate                       full result, writes nothing
 POST   /api/lots/{id}/apply                          applies and verifies
 
-GET    /api/lots/{id}/documents/{doc}/page/{n}.png   ?v=before|after&dpi=
-GET    /api/lots/{id}/documents/{doc}/diff/{n}.png   verification image
+GET    /api/lots/{id}/documents/{doc}/page/{n}.png   ?v=before|after&r=&dpi=
+GET    /api/lots/{id}/documents/{doc}/diff/{n}.png   ?r=&dpi=, verification image
 GET    /api/lots/{id}/documents/{doc}/download
 GET    /api/lots/{id}/download                       ZIP of modified documents, "_1" suffix
 
 POST   /api/lots/{id}/fonts                          upload a source font for repair
 ```
+
+Each document carries a `rev`, bumped by every apply and returned by it. Put it
+in `r=` on the "after" and diff images: renders are cached for ten minutes, so
+without it a second apply would show the first one's images.
 
 A rule looks like this:
 

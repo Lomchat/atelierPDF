@@ -33,6 +33,7 @@ function newDoc(x) {
     sim: {},                 // match identifier -> result
     outcome: null,
     has_output: !!x.has_output,
+    rev: x.rev || 0,         // bumped by every apply, busts the image caches
     /* Fine settings, indexed by match SIGNATURE and not by identifier: the
        identifiers (p0-1, p0-2…) are handed out in document order and shift as
        soon as a rule changes. The signature does not move. */
@@ -1051,20 +1052,23 @@ function pageSources(i) {
   const dpi = S.dpi || 130;
   const d = D();
   const touched = (d && d.outcome && d.outcome.touched_pages) || [];
+  // Same URL from one apply to the next = the browser shows the old render.
+  const after = `v=after&r=${(d && d.rev) || 0}&dpi=${dpi}`;
   if (S.view === 'diff') {
     // A page the apply did not touch has nothing to show in diff view: we
     // display the normal render and say so, rather than two renders for nothing.
     return touched.includes(i)
-      ? { main: `${base}/diff/${i}.png?dpi=${dpi}`, note: null }
-      : { main: `${base}/page/${i}.png?v=after&dpi=${dpi}`, note: 'page unchanged' };
+      ? { main: `${base}/diff/${i}.png?r=${(d && d.rev) || 0}&dpi=${dpi}`, note: null }
+      : { main: `${base}/page/${i}.png?${after}`, note: 'page unchanged' };
   }
   if (S.view === 'compare') {
     return {
       main: `${base}/page/${i}.png?v=before&dpi=${dpi}`,
-      top: `${base}/page/${i}.png?v=after&dpi=${dpi}`,
+      top: `${base}/page/${i}.png?${after}`,
     };
   }
-  return { main: `${base}/page/${i}.png?v=${S.view}&dpi=${dpi}` };
+  return { main: S.view === 'after' ? `${base}/page/${i}.png?${after}`
+                                    : `${base}/page/${i}.png?v=${S.view}&dpi=${dpi}` };
 }
 
 function loadPage(i) {
@@ -1526,6 +1530,7 @@ async function applyEdits() {
       if (!d || !r.outcome) continue;
       d.outcome = r.outcome;
       d.has_output = r.outcome.applied > 0;
+      if (r.rev != null) d.rev = r.rev;
       d.sim = {};
       for (const x of r.outcome.results) d.sim[x.id] = x;
     }
