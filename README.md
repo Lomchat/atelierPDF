@@ -123,7 +123,13 @@ is still the same font, just less amputated.
 Source fonts are looked up among the system fonts, then in `data/fonts/`: drop a
 `.ttf` there to make it available to every document (Noto Sans Hebrew and Inter,
 the font of Stripe invoices, are good candidates: few servers have them). When only a neighbour is found, it is at least
-one of the same weight.
+one of the same weight and the same kind: whether the letters have serifs, and how
+tall they are, is read from the outlines the document contains, not from its name.
+
+Only TrueType programs can be completed that way. For the others (PostScript, in all
+its formats, and fonts that are not embedded) the missing letters go to a small font of
+their own, added to the document and used just for them, in the middle of a word if
+need be. Drawn from the same source font, they cannot be told apart.
 
 ### Proof, not promise
 
@@ -368,11 +374,6 @@ Stated plainly, because the tool refuses rather than guesses:
 - **Scanned pages with no text layer** — nothing is editable without OCR.
 - **Invisible OCR layers** — editable, but the visible image does not change.
   Flagged.
-- **Type1 / CFF font programs** — glyph injection is only implemented for
-  TrueType (`FontFile2`). Replacements needing an absent glyph in a CFF font are
-  refused, and uploading the source font does not help. Two ways out, not yet
-  built: injecting CFF charstrings, or swapping the embedded program for the full
-  source font (the PDF `/Widths` govern advance, so layout would be preserved).
 - **Dense formulas** — on a line that is pushed, a large operator or a stacked
   index may stay behind. The overlap check reports it if it ends up under text.
 - **Arabic script** — text can be searched, and numbers replaced, but writing

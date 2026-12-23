@@ -951,6 +951,12 @@ def _candidates(unit, edit: LineEdit) -> List[Tuple[object, str, bool]]:
             continue
         seen.add(key)
         out.append((op, key[1], i in near))
+    if host.font_key is not None:
+        # Fonts made for this document, for what the others cannot draw
+        out += [(loan, "", True) for font in dict.fromkeys(
+            unit.ops[i].font.objgen for i in list(own) + list(near) if i in own or share)
+            for loan in next(unit.ops[i].font for i in near
+                             if unit.ops[i].font.objgen == font).loans]
     return out
 
 
@@ -1001,8 +1007,7 @@ def _choose_fonts(unit, edit: LineEdit, host) -> None:
         for ch in word:
             op = pick(ch)
             if op is None:
-                home = [f[0] for f in fonts if f[1] == _script(ch)
-                        and f[0].font.font_file_key == "FontFile2"]
+                home = [f[0] for f in fonts if f[1] == _script(ch)]
                 op = home[0] if home else host
                 edit.repairs.append((op.font, ch))
             add(op, ch)

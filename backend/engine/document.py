@@ -31,7 +31,8 @@ import pikepdf
 from . import layout, links
 from .bidi import has_rtl
 from .dates import DateMatch, apply_rule, find_dates, resolve_ambiguity
-from .fontrepair import FontLibrary, repair_font
+from . import loanfont
+from .fontrepair import FontLibrary, repair_font, source_for
 from .fonts import ABSENT, FontInfo
 from .search import Finder, TextMatch, merge, run_finder
 from .surgery import (_GAP_EM_THRESHOLD, ALIGNE, AUTO, EXACT, FIT, MOTS, PUSH, REFUS, REGROUPE,
@@ -914,8 +915,8 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
                 r = plan_replacement(u, rep)
                 d = _result_dict(r, page_of_unit.get(uid, 0))
                 if not r.ok and r.missing_glyphs:
-                    names = [_can_repair(fi, font_library, extra_font_paths, cache)
-                             for fi, _chars in _to_repair(u, rep, r)]
+                    names = [_can_repair(fi, chars, font_library, extra_font_paths, cache)
+                             for fi, chars in _to_repair(u, rep, r)]
                     d["repairable"] = ", ".join(dict.fromkeys(names)) \
                         if names and all(names) else None
                 results.append(d)
@@ -1151,8 +1152,9 @@ def _falls_short(h: _Hit, rep: Replacement, page) -> bool:
     aligned on something else than its start, an underline to stretch...
     """
     res = plan_replacement(h.unit, rep)
-    if not res.ok and all(c.isspace() for c in res.missing_glyphs):
-        # A blank needs no glyph when the line is laid out: it is a distance.
+    if not res.ok:
+        # The layout can borrow a letter from another font, and a blank needs no
+        # glyph there: it is a distance.
         return True
     if res.strategy == ALIGNE or rep.fit != AUTO:
         return False
@@ -1381,33 +1383,34 @@ def _to_repair(u, rep, r: ReplacementResult) -> List[Tuple[FontInfo, set]]:
     return list(out.values())
 
 
-def _can_repair(fi, library, extra_font_paths, cache) -> Optional[str]:
-    """Name of the source font that would make the repair possible, or None."""
-    if not fi.embedded or fi.font_file_key != "FontFile2":
-        return None
-    if fi.objgen in cache:
-        return cache[fi.objgen]
-    answer: Optional[str] = None
-    for key in (fi.display_name, fi.base_font):
-        if extra_font_paths and key in extra_font_paths:
-            answer = "uploaded font"
-            break
-    if answer is None:
-        try:
-            from .fontrepair import default_library
-            lib = library or default_library()
-            entry = lib.find(fi.base_font or fi.display_name)
-            if entry is not None:
-                answer = entry.ps_name or entry.full_name or entry.family
-        except Exception:
-            answer = None
-    cache[fi.objgen] = answer
-    return answer
+def _uploaded(fi, extra_font_paths) -> Optional[str]:
+    return next((extra_font_paths[key] for key in (fi.display_name, fi.base_font)
+                 if extra_font_paths and key in extra_font_paths), None)
+
+
+def _can_repair(fi, chars, library, extra_font_paths, cache) -> Optional[str]:
+    """Where the missing letters would come from, None if some have no source."""
+    key = (fi.objgen, frozenset(chars))
+    if key not in cache:
+        names, left = [], sorted(chars)
+        path = _uploaded(fi, extra_font_paths)
+        while left:
+            found = source_for(fi, left, library, path)
+            if found is None:
+                break
+            font, name, _exact = found
+            covered = font.getBestCmap() or {}
+            font.close()
+            names.append("uploaded font" if path else name)
+            left, path = [ch for ch in left if ord(ch) not in covered], None
+        cache[key] = None if left else ", ".join(dict.fromkeys(names))
+    return cache[key]
 
 
 def _repair_pass(pdf, unit_by_id, by_unit, font_cache, font_library,
                  extra_font_paths) -> List[dict]:
-    needed: Dict[str, set] = {}
+    """Gives the document the letters its fonts lack for the replacements."""
+    needed: Dict[str, Tuple[FontInfo, set, set]] = {}         # font, letters, units
     for uid, reps in by_unit.items():
         u = unit_by_id[uid]
         for rep in reps:
@@ -1415,31 +1418,57 @@ def _repair_pass(pdf, unit_by_id, by_unit, font_cache, font_library,
             if r.ok or not r.missing_glyphs:
                 continue
             for fi, chars in _to_repair(u, rep, r):
-                needed.setdefault(fi.objgen, set()).update(chars)
+                _fi, letters, units = needed.setdefault(fi.objgen, (fi, set(), set()))
+                letters.update(chars)
+                units.add(uid)
 
     if not needed:
         return []
 
     objgen_to_obj = _index_font_objects(pdf)
     repairs: List[dict] = []
-    for objgen, chars in needed.items():
-        fi = font_cache.get(objgen)
+    for objgen, (fi, letters, units) in needed.items():
+        wanted = sorted(letters)
+        path = _uploaded(fi, extra_font_paths)
+        added, sources, exact, reason = [], [], True, None
+
+        # The best repair is in the font itself, which TrueType programs allow
         fobj = objgen_to_obj.get(objgen)
-        if fi is None or fobj is None:
-            repairs.append({"font": "?", "ok": False, "requested": sorted(chars),
-                            "added": [], "reason": "font not found in the resources"})
-            continue
-        src = None
-        for key in (fi.display_name, fi.base_font):
-            if extra_font_paths and key in extra_font_paths:
-                src = extra_font_paths[key]
+        if fobj is not None and fi.embedded and fi.font_file_key == "FontFile2":
+            rr = repair_font(pdf, fobj, fi, wanted, library=font_library, source_path=path)
+            added, reason = list(rr.added) if rr.ok else [], rr.reason
+            if added:
+                sources, exact = [rr.source_name], rr.exact_source
+
+        # Otherwise in a font of its own, next to it
+        left = [ch for ch in wanted if ch not in added]
+        while left:
+            found = source_for(fi, left, font_library, path)
+            if found is None:
                 break
-        rr = repair_font(pdf, fobj, fi, sorted(chars),
-                         library=font_library, source_path=src)
+            font, name, same = found
+            try:
+                loan, have = loanfont.build(pdf, fi, font, left, same, font_cache)
+            except Exception as e:
+                reason = "cannot build a font for the missing letters: %s" % e
+                break
+            finally:
+                font.close()
+            if loan is None or not all([loanfont.register(loan, unit_by_id[uid].resources)
+                                        for uid in units]):
+                break
+            fi.loans.append(loan)
+            added += have
+            sources.append(name)
+            exact = exact and same
+            left, path = [ch for ch in left if ch not in have], None
+
         repairs.append({
-            "font": fi.display_name, "requested": sorted(chars), "ok": rr.ok,
-            "added": rr.added, "source": rr.source_name,
-            "exact_source": rr.exact_source, "reason": rr.reason,
+            "font": fi.display_name, "requested": wanted, "ok": bool(added),
+            "added": added, "source": ", ".join(dict.fromkeys(s for s in sources if s)) or None,
+            "exact_source": exact and bool(added),
+            "reason": "no source for: %s" % " ".join(left) if added and left
+            else None if added else reason or "no source font for these letters",
         })
     return repairs
 

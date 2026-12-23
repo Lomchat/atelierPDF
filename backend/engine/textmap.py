@@ -180,6 +180,7 @@ class ContentUnit:
     text: str = ""
     char_refs: List[Optional[CharRef]] = field(default_factory=list)
     stream_obj = None               # pikepdf object to rewrite
+    resources = None                # its resources, where fonts are named
     instance_count: int = 1         # number of times the unit is drawn
     parse_error: Optional[str] = None
     moves: int = 0                  # explicit positionings met so far
@@ -284,7 +285,7 @@ class ContentWalker:
             unit.stream_obj = page
             self.units[unit_id] = unit
             units.append(unit)
-            resources = page.get("/Resources")
+            resources = unit.resources = page.get("/Resources")
             self._scan(unit, instrs, resources, page_number, units, depth=0)
             self._finalize(unit)
         except Exception as e:
@@ -495,7 +496,7 @@ class ContentWalker:
         sub.stream_obj = xo
         self.units[xid] = sub
         units.append(sub)
-        sub_res = xo.get("/Resources") or resources
+        sub_res = sub.resources = xo.get("/Resources") or resources
         # An XObject carries its own matrix, composed with the context's.
         try:
             mx = xo.get("/Matrix")

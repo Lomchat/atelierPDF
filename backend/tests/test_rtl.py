@@ -107,14 +107,3 @@ def test_arabic_is_refused_rather_than_drawn_with_the_wrong_shapes():
         doc.new_page().insert_text((72, 72), 'Old name')
         result = process(doc.tobytes(), [Finder(id='a', query='Old', replace='سلام')])
     assert result.applied == 0 and 'Arabic' in result.results[0]['reason']
-
-
-def test_glyph_emptied_by_the_subsetter_is_not_mistaken_for_a_drawn_one():
-    # A CFF subset keeps the number of the glyphs it drops, with no outline:
-    # "7" would come out invisible.
-    with fitz.open() as doc:
-        doc.new_page().insert_htmlbox(fitz.Rect(40, 40, 400, 100), '<p>Total 1001</p>')
-        doc.subset_fonts()
-        raw = doc.tobytes()
-    result = process(raw, [Finder(id='a', query='1001', replace='1007')])
-    assert result.applied == 0 and result.results[0]['missing'] == ['7']

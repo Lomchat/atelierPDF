@@ -112,6 +112,16 @@ class FontInfo:
     # text: without them we fall back on an approximation.
     ascent: float = 780.0
     descent: float = -220.0
+    cap_height: float = 0.0        # 0 = not stated
+    x_height: float = 0.0
+    flags: int = 0                 # descriptor flags: serif, fixed pitch, italic...
+    font_obj: Optional[object] = None
+    program: Optional[object] = None      # see program.py
+    siblings: Optional[dict] = None       # the fonts met with this one
+
+    # Small fonts added to the document, holding letters this one lacks and that
+    # could not be added to it. See loanfont.py.
+    loans: List[object] = field(default_factory=list)
 
     # ------------------------------------------------------------------
     # Advance widths
@@ -618,7 +628,7 @@ def analyze_font(key: str, font_obj, cache: Dict[str, FontInfo]) -> FontInfo:
     if cached is not None:
         return cached
 
-    fi = FontInfo(key=key, objgen=objgen)
+    fi = FontInfo(key=key, objgen=objgen, font_obj=font_obj, siblings=cache)
     cache[objgen] = fi
 
     fi.subtype = _s(font_obj.get("/Subtype")) or ""
@@ -684,6 +694,9 @@ def analyze_font(key: str, font_obj, cache: Dict[str, FontInfo]) -> FontInfo:
     if descriptor is not None:
         flags = int(_num(descriptor.get("/Flags"), 0) or 0)
         fi.symbolic = bool(flags & 4) and not (flags & 32)
+        fi.flags = flags
+        fi.cap_height = _num(descriptor.get("/CapHeight"), 0.0) or 0.0
+        fi.x_height = _num(descriptor.get("/XHeight"), 0.0) or 0.0
         fi.default_width = _num(descriptor.get("/MissingWidth"), 0.0) or 0.0
         asc = _num(descriptor.get("/Ascent"))
         desc = _num(descriptor.get("/Descent"))

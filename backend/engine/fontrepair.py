@@ -29,11 +29,13 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import pikepdf
 
 from .fonts import FontInfo
+from .loanfont import outline
+from .program import program_of
 from .glyphlist import unicode_to_glyph_name
 
 FONT_DIRS = [
@@ -46,6 +48,64 @@ _NAME_CLEAN = re.compile(r"[^a-z0-9]")
 
 # pdf-lib and others tell embedded copies apart with a number: "Arial-Bold-4734"
 _COPY_NUMBER = re.compile(r"-\d+$")
+
+
+# Families under another name: the free version of a font, or its current name.
+_FAMILIES = {
+    "timesnewroman": "LiberationSerif", "timesnewromanps": "LiberationSerif",
+    "timesnewromanpsmt": "LiberationSerif", "times": "LiberationSerif",
+    "arial": "LiberationSans", "arialmt": "LiberationSans", "helvetica": "LiberationSans",
+    "couriernew": "LiberationMono", "couriernewpsmt": "LiberationMono",
+    "courier": "LiberationMono", "palatino": "P052", "palatinolinotype": "P052",
+    "urwpalladiol": "P052", "bookantiqua": "P052", "centuryschoolbook": "C059",
+    "newcenturyschlbk": "C059", "centuryschl": "C059",
+}
+
+_WEIGHTS = ((r"thin|hairline", 100), (r"extra ?light|ultra ?light", 200), (r"light", 300),
+            (r"semi ?bold|demi", 600), (r"extra ?bold|ultra ?bold", 800),
+            (r"black|heavy", 900), (r"bold|bd", 700), (r"medium", 500))
+
+_MONO = re.compile(r"mono|courier|consol|menlo|typewriter|code|fixed", re.I)
+_SERIF = re.compile(
+    r"serif|times|roman|garamond|georgia|minion|caslon|baskerville|palat|bodoni|didot|"
+    r"century|cambria|bookman|antiqua|charter|merriweather|playfair|lora|utopia|"
+    r"sabon|bembo|goudy|dante|jenson|warnock|constantia|slab|mincho|song|david|frank", re.I)
+_SANS = re.compile(r"sans|gothic|grotesk|grotesque", re.I)
+
+
+def _style_of(name: str) -> Tuple[bool, int]:
+    """(italic, weight) a font name announces."""
+    italic = bool(re.search(r"ital|obli|slanted|bdita|(?<=[a-z-])It(?![a-z])", name, re.I
+                            if re.search(r"ital|obli|slanted|bdita", name, re.I) else 0))
+    for pattern, weight in _WEIGHTS:
+        if re.search(pattern, name, re.I):
+            return italic, weight
+    return italic, 400
+
+
+def _kind(name: str, flags: int, serif: Callable[[], Optional[bool]]) -> str:
+    """The family to fall back on for an unknown font."""
+    if flags & 1 or _MONO.search(name):
+        return "Liberation Mono"
+    drawn = serif()
+    if drawn is None:
+        drawn = bool(_SERIF.search(name) or flags & 2) and not _SANS.search(name)
+    return "Liberation Serif" if drawn else "Liberation Sans"
+
+
+def _tex_name(name: str) -> str:
+    """The fonts of TeX, under the name of their current edition."""
+    m = re.match(r"^Nimbus(RomNo9L|SanL|MonL)-(Regu|Medi|Bold)(Ital|Obli)?$", name)
+    if m:
+        family = {"RomNo9L": "NimbusRoman", "SanL": "NimbusSans", "MonL": "NimbusMonoPS"}
+        style = ("" if m.group(2) == "Regu" else "Bold") + ("Italic" if m.group(3) else "")
+        return "%s-%s" % (family[m.group(1)], style or "Regular")
+    m = re.match(r"^(?:CM|SF|EC)(BXTI|BX|TI|TT|SSBX|SSI|SS|R|RM)\d+$", name, re.I)
+    if m:
+        return {"BX": "LMRoman10-Bold", "BXTI": "LMRoman10-BoldItalic", "TI": "LMRoman10-Italic",
+                "TT": "LMMono10-Regular", "SS": "LMSans10-Regular", "SSI": "LMSans10-Oblique",
+                "SSBX": "LMSans10-Bold"}.get(m.group(1).upper(), "LMRoman10-Regular")
+    return re.sub(r"^(LM(?:Roman|Sans|Mono))\d+-", r"\g<1>10-", name)
 
 
 def _norm(s: str) -> str:
@@ -174,23 +234,37 @@ class FontLibrary:
 
     # -- lookup -----------------------------------------------------------
 
-    def find(self, base_font: str) -> Optional[FontFileEntry]:
-        """Find the font file matching a PDF /BaseFont."""
+    def find_for(self, fi: FontInfo) -> Optional[FontFileEntry]:
+        return self.find(fi.base_font or fi.display_name, fi.flags, program_of(fi).serif)
+
+    def find(self, base_font: str, flags: int = 0,
+             serif: Callable[[], Optional[bool]] = lambda: None) -> Optional[FontFileEntry]:
+        """
+        Find the font file matching a PDF /BaseFont, or failing that the closest
+        in kind. `flags` are those of the font descriptor, `serif` tells whether
+        the letters of the document have serifs, for a name that says nothing.
+        """
         self.scan()
         raw = (base_font or "").split("+")[-1]
-        candidates = [raw, raw.replace(",", "-"), _COPY_NUMBER.sub("", raw),
-                      raw.split(",")[0], raw.split("-")[0]]
-
-        for c in candidates:
-            e = self.by_key.get(_norm(c))
-            if e is not None:
+        plain = _COPY_NUMBER.sub("", raw)
+        for c in (raw, raw.replace(",", "-"), plain, _tex_name(plain)):
+            e = self.by_key.get(_norm(c)) if c else None
+            if e is not None and self._key_rank[_norm(c)] >= 1:
                 return e
 
         # A brand in front of the real name: "InvoiceInter-SemiBold"
-        whole = _norm(_COPY_NUMBER.sub("", raw))
+        whole = _norm(plain)
         for k in sorted(self.by_key, key=len, reverse=True):
             if len(k) >= 8 and self._key_rank[k] == 3 and whole.endswith(k):
                 return self.by_key[k]
+
+        # The right family, in the closest style
+        family = _norm(re.split(r"[-,]", plain)[0])
+        family = _norm(_FAMILIES.get(family, family))
+        kin = [e for e in self.entries if _norm(e.family) == family
+               or _norm(re.split(r"[-,]", e.ps_name)[0]) == family]
+        if kin:
+            return self._closest(kin, plain, flags)
 
         # Prefix match, for a name the generator truncated. We want the
         # *closest* neighbour, so the shortest key that still covers the
@@ -198,19 +272,31 @@ class FontLibrary:
         # a variant nobody asked for.
         target = _norm(raw)
         if len(target) >= 5:
-            best: Optional[FontFileEntry] = None
-            best_len = None
-            for k, e in self.by_key.items():
-                if len(k) < 5 or not (k.startswith(target) or target.startswith(k)):
-                    continue
-                score = abs(len(k) - len(target))
-                if best_len is None or score < best_len or \
-                        (score == best_len and e.is_regular and not best.is_regular):
-                    best, best_len = e, score
-            if best is not None:
-                return best
+            near = [(abs(len(k) - len(target)), not e.is_regular, k)
+                    for k, e in self.by_key.items() if len(k) >= 5
+                    and (k.startswith(target) or target.startswith(k))]
+            if near:
+                return self.by_key[min(near)[2]]
 
-        return self._fontconfig(raw)
+        # fc-match always answers, with DejaVu Sans when it does not know
+        e = self._fontconfig(raw)
+        if e is not None and not (_norm(e.ps_name).startswith("dejavusans")
+                                  and not re.search("dejavu|vera", raw, re.I)):
+            return e
+        kin = [x for x in self.entries if _norm(x.family) == _norm(_kind(plain, flags, serif))]
+        return self._closest(kin, plain, flags) if kin else e
+
+    @staticmethod
+    def _closest(entries: Sequence["FontFileEntry"], name: str, flags: int) -> "FontFileEntry":
+        italic, weight = _style_of(name)
+        italic = italic or bool(flags & 64)
+        if flags & (1 << 18):
+            weight = max(weight, 700)
+
+        def distance(e):
+            i, w = _style_of("%s %s" % (e.ps_name, e.subfamily))
+            return (i != italic, abs(w - weight), len(e.ps_name))
+        return min(entries, key=distance)
 
     @staticmethod
     def _fontconfig(name: str, char: str = "") -> Optional[FontFileEntry]:
@@ -270,6 +356,43 @@ class RepairResult:
 # --------------------------------------------------------------------------
 # Repair
 # --------------------------------------------------------------------------
+
+
+def is_same_font(entry: FontFileEntry, fi: FontInfo) -> bool:
+    """Is this the very font of the document, rather than a substitute?"""
+    plain = _COPY_NUMBER.sub("", (fi.base_font or fi.display_name).split("+")[-1])
+    names = {_norm(entry.ps_name), _norm(entry.full_name)}
+    return bool({_norm(plain), _norm(_tex_name(plain))} & names) \
+        or (len(_norm(entry.ps_name)) >= 8 and _norm(plain).endswith(_norm(entry.ps_name)))
+
+
+def source_for(fi: FontInfo, chars: Sequence[str], library: Optional[FontLibrary] = None,
+               source_path: Optional[str] = None):
+    """
+    (open font, name, is it the very same font) to draw `chars` from, for a font
+    of the document; None if nothing here can. The caller closes the font.
+    """
+    from fontTools.ttLib import TTFont
+
+    lib = library or default_library()
+    if source_path and os.path.exists(source_path):
+        tries = [(FontFileEntry(path=source_path, ps_name=os.path.basename(source_path)), True)]
+    else:
+        first = lib.find_for(fi)
+        tries = [(first, first is not None and is_same_font(first, fi)),
+                 (lib._fontconfig(fi.base_font or fi.display_name, chars[0]), False)]
+    for entry, exact in tries:
+        if entry is None:
+            continue
+        try:
+            tt = TTFont(entry.path, fontNumber=entry.index, ignoreDecompileErrors=True)
+            cmap = tt.getBestCmap() or {}
+        except Exception:
+            continue
+        if any(ord(ch) in cmap for ch in chars):
+            return tt, entry.ps_name or entry.full_name or entry.family, exact
+        tt.close()
+    return None
 
 
 def _pdf_font_objects(font_obj) -> Tuple[object, object, object]:
@@ -372,19 +495,14 @@ def repair_font(pdf: pikepdf.Pdf, font_obj, fi: FontInfo, needed: Sequence[str],
         exact = True
     else:
         lib = library or default_library()
-        entry = lib.find(fi.base_font or fi.display_name)
+        entry = lib.find_for(fi)
         if entry is not None:
-            exact = _norm(entry.ps_name) == _norm(
-                _COPY_NUMBER.sub("", (fi.base_font or "").split("+")[-1])) \
-                or _norm(entry.full_name) == _norm(fi.display_name)
+            exact = is_same_font(entry, fi)
     if entry is None:
         return RepairResult(ok=False, reason="no source font found for \"%s\""
                                              % fi.display_name)
 
     try:
-        from fontTools.pens.recordingPen import DecomposingRecordingPen
-        from fontTools.pens.transformPen import TransformPen
-        from fontTools.pens.ttGlyphPen import TTGlyphPen
         from fontTools.ttLib import TTFont
     except Exception as e:
         return RepairResult(ok=False, reason="fontTools unavailable: %s" % e)
@@ -423,8 +541,7 @@ def repair_font(pdf: pikepdf.Pdf, font_obj, fi: FontInfo, needed: Sequence[str],
 
     try:
         return _inject_glyphs(pdf, sub, src, fi, missing, entry, exact,
-                              font_dict, desc_font, descriptor, ff,
-                              DecomposingRecordingPen, TransformPen, TTGlyphPen)
+                              font_dict, desc_font, descriptor, ff)
     finally:
         try:
             src.close()
@@ -434,8 +551,7 @@ def repair_font(pdf: pikepdf.Pdf, font_obj, fi: FontInfo, needed: Sequence[str],
 
 def _inject_glyphs(pdf, sub, src, fi: FontInfo, missing: List[str],
                    entry: FontFileEntry, exact: bool,
-                   font_dict, desc_font, descriptor, ff,
-                   DecomposingRecordingPen, TransformPen, TTGlyphPen) -> RepairResult:
+                   font_dict, desc_font, descriptor, ff) -> RepairResult:
     src_upem = float(src["head"].unitsPerEm) if "head" in src else 1000.0
     sub_upem = float(sub["head"].unitsPerEm) if "head" in sub else 1000.0
     scale = (sub_upem / src_upem) if src_upem else 1.0
@@ -469,14 +585,7 @@ def _inject_glyphs(pdf, sub, src, fi: FontInfo, missing: List[str],
             continue
 
         try:
-            rec = DecomposingRecordingPen(src_glyphs)
-            src_glyphs[src_name].draw(rec)
-            pen = TTGlyphPen(None)
-            if abs(scale - 1.0) > 1e-9:
-                rec.replay(TransformPen(pen, (scale, 0, 0, scale, 0, 0)))
-            else:
-                rec.replay(pen)
-            new_glyph = pen.glyph()
+            new_glyph = outline(src_glyphs, src_name, scale, "glyf" not in src)
         except Exception:
             skipped.append(ch)
             continue
