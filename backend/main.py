@@ -1050,7 +1050,9 @@ async def diff_png(sid: str, did: str, page: int, dpi: int = 130) -> Response:
         try:
             stored = (doc.last_outcome or {}).get("page_boxes") or {}
             boxes = stored.get(str(page)) or stored.get(page) or []
-            return diff_image(before, after, page, boxes, dpi=dpi)
+            overlaps = [e["bbox"] for e in (doc.last_outcome or {}).get("overlaps") or []
+                        if e["page"] == page]
+            return diff_image(before, after, page, boxes, dpi=dpi, overlaps_pt=overlaps)
         finally:
             before.close()
             after.close()

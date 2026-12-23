@@ -132,6 +132,13 @@ second, independent check reads the glyph id actually used for every character �
 id 0 is `.notdef` by definition, and a positive id with a zero-width box means
 the glyph does not exist. A single one forces the verdict to fail.
 
+The same goes for **text drawn over other text**: it happens on the rest of the
+line, which is masked too. A third check compares glyph boxes before and after,
+and reports the overlaps that were not there. What the source layers on purpose
+(simulated bold, form lines, watermarks, text hidden under its correction) is left
+alone. An overlap fails the verdict and is framed in red in the Verify tab; the
+public API then returns an error instead of the file, as for any failed check.
+
 ---
 
 ## Reference results
@@ -352,8 +359,8 @@ Stated plainly, because the tool refuses rather than guesses:
   refused, and uploading the source font does not help. Two ways out, not yet
   built: injecting CFF charstrings, or swapping the embedded program for the full
   source font (the PDF `/Widths` govern advance, so layout would be preserved).
-- **Dense formulas** — on a line that is pushed, a stacked index or a floating
-  accent may stay behind.
+- **Dense formulas** — on a line that is pushed, a large operator or a stacked
+  index may stay behind. The overlap check reports it if it ends up under text.
 - **Arabic script** — text can be searched, and numbers replaced, but writing
   Arabic letters is refused: their shape depends on their neighbours.
 - **Digital signatures** — any modification invalidates them, by design.

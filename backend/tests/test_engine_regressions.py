@@ -141,3 +141,59 @@ def test_text_is_condensed_rather_than_drawn_over_the_next_column():
     result = process(raw, [Finder(id='a', query='Total', replace='Grand total amount')])
     assert result.applied == 1 and drawn(result.pdf_bytes)[1] == []
     assert '4,000.00' in text_of(result.pdf_bytes)
+
+
+def test_text_drawn_over_its_neighbour_fails_the_verification():
+    raw = make_pdf([(72, 100, 'Total', False), (102, 100, '4,000.00', False)])
+    rules = [Finder(id='a', query='Total', replace='Grand total')]
+    result = process(raw, rules, fits={'p0-1': 'exact'})        # forced: it runs over
+    assert result.verification['acceptable'] is False
+    assert result.verification['severity'] == 'drift'
+    assert [(o['page'], o['new']) for o in result.overlaps] == [(0, 'Grand total')]
+    assert not process(raw, rules).overlaps
+
+
+@pytest.mark.parametrize('under', [
+    [(72.4, 100, 'Client Martin SA', False)],                   # simulated bold
+    [(72, 101, '_' * 60, False)],                               # form line
+    [(72, 100, 'Some older text, corrected on top', False)],
+])
+def test_text_layered_on_purpose_is_not_reported(under):
+    raw = make_pdf(under + [(72, 100, 'Client Martin SA', False)])
+    result = process(raw, [Finder(id='a', query='Martin', replace='Christophe')])
+    assert result.applied and not result.overlaps
+    assert result.verification['acceptable']
+
+
+def test_text_after_an_exponent_moves_too():
+    raw = pieces('see the former', ('1', 7, 5), '. Next', ' sentence')
+    result = process(raw, [Finder(id='a', query='former', replace='previous one')])
+    assert result.applied == 1 and not result.overlaps
+    assert drawn(result.pdf_bytes) == ('see the previous one1. Next sentence', [])
+
+
+def test_longer_text_stops_before_a_column_that_is_not_level():
+    # The other column falls between two lines: no word is at the same height.
+    raw = make_pdf([(72, 100, 'the first column is at least the', False),
+                    (250, 94, 'Other column', False), (250, 107, 'goes on here', False)])
+    result = process(raw, [Finder(id='a', query='the', replace='all of these', whole_word=True)])
+    assert result.applied == 2 and not result.overlaps
+    assert result.verification['acceptable']
+
+
+def test_accent_drawn_on_its_own_does_not_cut_the_line():
+    # TeX writes "Gál" as G, then the accent, then "al" starting under it.
+    width = lambda t: fitz.get_text_length(t, fontsize=12)
+    x = 72 + width('by A. G')
+    raw = make_pdf([])
+    with fitz.open(stream=raw, filetype='pdf') as doc:
+        for at, text in ((72, 'by A. G'), (x + 1.3, '\u00b4'), (x, 'al and others')):
+            doc[0].insert_text((at, 100), text, fontsize=12)
+        raw = doc.tobytes()
+    result = process(raw, [Finder(id='a', query='by', replace='written by')])
+    assert result.applied == 1 and not result.overlaps
+    shift = width('written by') - width('by')
+    with fitz.open(stream=result.pdf_bytes, filetype='pdf') as doc:
+        start = {chr(c[0]): c[2][0] for s in doc[0].get_texttrace() for c in s['chars']}
+    assert start['G'] == pytest.approx(x - width('G') + shift, abs=0.1)
+    assert start['\u00b4'] == pytest.approx(x + 1.3 + shift, abs=0.1)

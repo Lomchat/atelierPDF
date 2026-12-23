@@ -15,6 +15,7 @@ green = expected modification region, red = unexplained drift.
 from __future__ import annotations
 
 import io
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -428,10 +429,12 @@ def compare_pages(before: fitz.Document, after: fitz.Document,
 
 
 def diff_image(before: fitz.Document, after: fitz.Document, page_number: int,
-               boxes_pt: Sequence[Sequence[float]], dpi: int = 110) -> bytes:
+               boxes_pt: Sequence[Sequence[float]], dpi: int = 110,
+               overlaps_pt: Sequence[Sequence[float]] = ()) -> bytes:
     """
     Control image: the document in pale grey, the expected modifications in
-    green, any unexpected drift in bright red.
+    green, any unexpected drift in bright red, and a red frame around text drawn
+    over other text.
     """
     a = render_page(before, page_number, dpi=dpi, gray=True)[:, :, 0].astype(np.int16)
     b = render_page(after, page_number, dpi=dpi, gray=True)[:, :, 0].astype(np.int16)
@@ -453,6 +456,9 @@ def diff_image(before: fitz.Document, after: fitz.Document, page_number: int,
 
     rgb[inside] = np.array([16, 160, 88], dtype=np.uint8)
     rgb[outside] = np.array([220, 38, 38], dtype=np.uint8)
+    for box in overlaps_pt:
+        area = _boxes_to_mask([box], a.shape, sx, sy)
+        rgb[area & _dilate(~area, 2)] = np.array([220, 38, 38], dtype=np.uint8)
 
     from PIL import Image
 
@@ -517,3 +523,189 @@ def new_outside_page(before_bytes: bytes, after_bytes: bytes) -> int:
         return counts
 
     return sum((clipped(after_bytes) - clipped(before_bytes)).values())
+
+
+# --------------------------------------------------------------------------
+# Text drawn over other text
+# --------------------------------------------------------------------------
+
+# Two glyphs collide when they share this much of the narrower one, and lie at
+# the same height. Kerning goes up to a third of a letter; between two glyphs of
+# one string, where it applies, we ask for a little more.
+_COLLISION, _COLLISION_SAME_RUN, _SAME_HEIGHT = 0.45, 0.6, 0.6
+# From this share on, a glyph of the source counts as already covered.
+_TOUCHED = 0.15
+
+# A letter printed twice this close (in ems) is a simulated bold or a shadow.
+_TWIN_EM = 0.15
+
+# Text is often written over a row of these, on purpose: forms, summaries.
+_LEADERS = frozenset(map(ord, "_.-\u2010\u2013\u2014\u00b7\u2026"))
+
+
+@dataclass
+class _Glyph:
+    cp: int
+    font: str
+    size: float
+    lo: float                 # along the text
+    hi: float
+    top: float                # across it
+    bottom: float
+    axis: str                 # "h" | "v"
+    run: Tuple[int, int]      # (span, rank): neighbours of one string follow
+
+    def near(self, other: "_Glyph", tol: float) -> bool:
+        return self.cp == other.cp and self.axis == other.axis \
+            and abs(self.lo - other.lo) < tol and abs(self.top - other.top) < tol
+
+
+def _visible_glyphs(page) -> List[_Glyph]:
+    out: List[_Glyph] = []
+    for n, span in enumerate(page.get_texttrace() or []):
+        if span.get("type") == 3 or span.get("opacity", 1) == 0:
+            continue
+        dx, dy = span["dir"]
+        axis = "h" if abs(dx) > 0.999 else "v" if abs(dy) > 0.999 else ""
+        if not axis:
+            continue              # slanted: a box says nothing about a collision
+        chars = span["chars"]
+        for i, (cp, gid, _origin, box) in enumerate(chars):
+            if cp <= 32 or gid < 0 or unicodedata.category(chr(cp)) in ("Mn", "Cf", "Zs"):
+                continue
+            if cp in _LEADERS and any(c[0] == cp for c in chars[max(0, i - 2):i]
+                                      + chars[i + 1:i + 3]):
+                continue
+            lo, hi, top, bottom = (box[0], box[2], box[1], box[3]) if axis == "h" \
+                else (box[1], box[3], box[0], box[2])
+            if hi - lo > 0.01 and bottom - top > 0.01:
+                out.append(_Glyph(cp, span.get("font") or "?", span.get("size") or 0.0,
+                                  lo, hi, top, bottom, axis, (n, i)))
+    return out
+
+
+def _follow(a: _Glyph, b: _Glyph) -> bool:
+    """Neighbours in one string: the cursor put them there, kerning included."""
+    return a.run[0] == b.run[0] and abs(a.run[1] - b.run[1]) == 1
+
+
+def _collisions(glyphs: List[_Glyph]) -> List[Tuple[_Glyph, _Glyph, float]]:
+    """
+    Pairs of glyphs that share some room, the leftmost first, and how much: 1.0
+    is where it becomes a collision.
+    """
+    # Rows of a few points, so as to compare a letter with its own line only.
+    rows: Dict[tuple, List[_Glyph]] = {}
+    for g in glyphs:
+        for row in range(int(g.top // 8), int(g.bottom // 8) + 1):
+            rows.setdefault((g.axis, row), []).append(g)
+
+    found: Dict[tuple, Tuple[_Glyph, _Glyph, float]] = {}
+    ghosts = set()
+    for row in rows.values():
+        row.sort(key=lambda g: (g.lo, g.run))
+        open_: List[_Glyph] = []
+        for g in row:
+            open_ = [o for o in open_ if o.hi > g.lo]
+            if g.run in ghosts or any(g.near(o, _TWIN_EM * g.size) for o in open_):
+                ghosts.add(g.run)
+                continue
+            for o in open_:
+                shared = min(o.hi, g.hi) - g.lo
+                narrow = min(o.hi - o.lo, g.hi - g.lo)
+                height = min(o.bottom, g.bottom) - max(o.top, g.top)
+                if shared > _TOUCHED * narrow \
+                        and height > _SAME_HEIGHT * min(o.bottom - o.top, g.bottom - g.top):
+                    limit = _COLLISION_SAME_RUN if _follow(o, g) else _COLLISION
+                    found[(o.run, g.run)] = (o, g, shared / narrow / limit)
+            open_.append(g)
+    return [p for p in found.values()
+            if p[0].run not in ghosts and p[1].run not in ghosts]
+
+
+def new_overlaps(before_bytes: bytes, after_bytes: bytes,
+                 pages: Sequence[int]) -> List[dict]:
+    """
+    Places where text is drawn over other text and was not before.
+
+    The third blind spot of pixel comparison: a replacement that runs into what
+    follows does it inside the mask, since the rest of the line is expected to
+    change. Boxes are compared instead.
+
+    Many documents overlap text on purpose, so what the source already does is
+    left alone: pairs it contains, wherever they have moved, and glyphs that
+    were already covered and have stayed in place (a watermark, a text hidden
+    under its correction).
+    """
+    from collections import Counter
+
+    out: List[dict] = []
+    before = fitz.open(stream=before_bytes, filetype="pdf")
+    after = fitz.open(stream=after_bytes, filetype="pdf")
+    try:
+        for pno in pages:
+            now = [(a, b) for a, b, share in _collisions(_visible_glyphs(after[pno]))
+                   if share > 1.0]
+            if not now:
+                continue
+            source = _visible_glyphs(before[pno])
+            was = _collisions(source)
+            # A little margin: a pair right on the limit must not look new.
+            known = Counter((a.cp, b.cp, a.font, b.font) for a, b, share in was
+                            if share > 0.8)
+            tight = set()         # fonts whose own letters overlap, by design
+            hidden = set()
+            for a, b, share in was:
+                if not _follow(a, b):
+                    hidden.update((a.run, b.run))
+                elif share > 0.8:
+                    tight.add(a.font)
+            # A string covered here and there is covered as a whole: the letters
+            # that show were only lucky to face a space.
+            length = Counter(g.run[0] for g in source)
+            layered = {n for n, c in Counter(run[0] for run in hidden).items()
+                       if c >= length[n] / 4.0}
+            covered: Dict[int, List[_Glyph]] = {}
+            for g in source:
+                if g.run in hidden or g.run[0] in layered:
+                    covered.setdefault(g.cp, []).append(g)
+
+            fresh = []
+            for a, b in now:
+                key = (a.cp, b.cp, a.font, b.font)
+                if known[key] > 0:
+                    known[key] -= 1
+                elif _follow(a, b) and a.font in tight:
+                    continue
+                elif not any(g.near(o, _STILL_PT) for g in (a, b)
+                             for o in covered.get(g.cp, ())):
+                    fresh.append((a, b))
+
+            m = after[pno].rotation_matrix
+            for group in _incidents(fresh):
+                lo, hi = min(g.lo for g in group), max(g.hi for g in group)
+                top, bottom = min(g.top for g in group), max(g.bottom for g in group)
+                r = fitz.Rect(lo, top, hi, bottom) if group[0].axis == "h" \
+                    else fitz.Rect(top, lo, bottom, hi)
+                r = (r * m).normalize()
+                out.append({"page": pno, "glyphs": len(group),
+                            "bbox": [round(v, 2) for v in r]})
+    finally:
+        before.close()
+        after.close()
+    return out
+
+
+def _incidents(pairs: List[Tuple[_Glyph, _Glyph]]) -> List[List[_Glyph]]:
+    """Colliding pairs side by side on a line are one and the same accident."""
+    groups: List[List[_Glyph]] = []
+    for a, b in sorted(pairs, key=lambda p: (p[0].axis, p[0].lo)):
+        for group in groups:
+            last = group[-1]
+            if last.axis == a.axis and a.lo - max(g.hi for g in group) < a.size \
+                    and min(last.bottom, a.bottom) > max(last.top, a.top):
+                group += [a, b]
+                break
+        else:
+            groups.append([a, b])
+    return groups

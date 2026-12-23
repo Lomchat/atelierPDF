@@ -56,8 +56,14 @@ _BLANK_EM = 0.25
 # Exponents, indices, footnote marks: smaller than the text, off its baseline by
 # at most this, and this close to what they go with (in ems).
 _RAISED_SIZE, _RAISED_EM, _RAISED_GAP = 0.85, 0.6, 0.3
+# What letters cover above and below their baseline, in ems.
+_INK_TOP, _INK_BOTTOM = 0.7, 0.2
 # Below this (text units), a displacement is rounding noise.
 _EPS = 1e-4
+
+# Accents that TeX draws on their own, on top of a letter: the letter comes next
+# in the stream, and starts before the accent ends.
+_ACCENTS = frozenset("´`¨ˆ˜¸˘ˇ˙˚¯˝^~")
 
 SCATTERED = "the letters of this line are not drawn next to each other"
 
@@ -238,7 +244,7 @@ def _cells(unit, chain: List[_Atom], as_stored: bool = False) -> List[Cell]:
         op = unit.ops[a.op]
         k = (a.x1 - a.x0) / (op.total_advance() or 1.0)
         if as_stored:
-            blank = n > 0 and a.first > chain[n - 1].last
+            blank = n > 0 and unit.text[chain[n - 1].last:a.first] == " "
         else:
             blank = bool(out) and (a.x0 - out[-1].x1) > a.em * _SPACE_EM \
                 and not out[-1].char.isspace() and not unit.text[a.first].isspace()
@@ -283,20 +289,27 @@ def _reads_rtl(drawn: str, page_rtl: bool) -> bool:
     return page_rtl and (strong[0] or strong[-1])
 
 
-def _settle(unit, start: int, first: int, last: int) -> Optional[Line]:
+def _solid(unit, atoms: List[_Atom]) -> List[_Atom]:
+    """Without the accents drawn on their own, unless there is nothing else."""
+    return [a for a in atoms if unit.text[a.first:a.last] not in _ACCENTS] or atoms
+
+
+def _settle(unit, start: int, parts: Sequence[Tuple[int, int]]) -> Optional[Line]:
     """
-    A line whose text is kept as it is in the stream, unit.text[first:last], but
-    with the position of its glyphs. None if they do not follow one another.
+    A line whose text is kept as it is in the stream, the ranges `parts` of
+    unit.text, but with the position of its glyphs. None if they do not follow
+    one another.
     """
-    atoms = _atoms(unit, first, last)
+    atoms = [a for first, last in parts for a in _atoms(unit, first, last)]
     if not atoms or any(a.axis is None for a in atoms):
         return None
-    for a, b in zip(atoms, atoms[1:]):
+    solid = _solid(unit, atoms)
+    for a, b in zip(solid, solid[1:]):
         if b.x0 < a.x0 or abs(b.perp - a.perp) > max(0.1, a.em * 0.04):
             return None
     cells = _cells(unit, atoms, as_stored=True)
     text = "".join(c.char for c in cells)
-    if text != unit.text[first:last]:
+    if text != "".join(unit.text[first:last] for first, last in parts):
         return None
     return Line(start=start, text=text, cells=cells, order=list(range(len(cells))),
                 exact=False, axis=atoms[0].axis, offset=atoms[0].perp)
@@ -332,7 +345,7 @@ def build_view(unit) -> View:
 
     def add_plain(first: int, last: int) -> None:
         """Untouched text keeps its own segmentation, character for character."""
-        line = _settle(unit, 0, first, last) if page_rtl > page_ltr else None
+        line = _settle(unit, 0, [(first, last)]) if page_rtl > page_ltr else None
         # A date or a phone number under Hebrew lines, flush with their right
         # edge, hangs from that edge too.
         if line and any(abs(line.cells[-1].x1 - x) < 1.0 for x in rights):
@@ -370,6 +383,59 @@ def build_view(unit) -> View:
         add(Line(start=0, text=read, cells=cells, order=order, rtl=rtl, mixed=True,
                  exact=exact, axis=chain[0].axis, offset=chain[0].perp))
     return View("".join(text), lines)
+
+
+def row_of(unit, first: int, last: int) -> List[Tuple[int, int]]:
+    """
+    The pieces of unit.text that share a line with unit.text[first:last].
+
+    An exponent or a symbol cuts the text: in "the former[1]. Next", the full
+    stop starts a new piece, and must still follow when "former" gets longer.
+    """
+    if unit.view.lines:
+        return [(first, last)]        # rebuilt from geometry already
+    if unit.rows is None:
+        unit.rows = _rows(unit)
+    return unit.rows.get(first, [(first, last)])
+
+
+def _rows(unit) -> Dict[int, List[Tuple[int, int]]]:
+    out: Dict[int, List[Tuple[int, int]]] = {}
+    recent: List[Tuple[_Atom, List[Tuple[int, int]]]] = []     # (last block, pieces)
+    pos = 0
+    for part in unit.text.split("\n"):
+        first, last = pos, pos + len(part)
+        pos = last + 1
+        atoms = _atoms(unit, first, last)
+        if not atoms or any(a.axis is None for a in atoms):
+            continue
+        head, tail = atoms[0], max(_solid(unit, atoms), key=lambda a: a.x1)
+        row = [(first, last)]
+        for n in range(len(recent) - 1, -1, -1):
+            end, pieces = recent[n]
+            if abs(end.axis[0] - head.axis[0]) + abs(end.axis[1] - head.axis[1]) < 1e-3 \
+                    and abs(end.perp - head.perp) < max(0.1, end.em * 0.04) \
+                    and _JOIN_MIN * end.em <= head.x0 - _reach(unit, end, head.x0) \
+                    < _JOIN_MAX * end.em:
+                pieces.append(row[0])
+                row = pieces
+                del recent[n]
+                break
+        out[first] = row
+        recent = recent[-11:] + [(tail, row)]
+    return out
+
+
+def _reach(unit, end: _Atom, until: float) -> float:
+    """How far a line goes past its last block, thanks to what is attached to it."""
+    edge = end.x1
+    for a, limit in sorted(_neighbours(unit, end.axis, end.perp, end.em),
+                           key=lambda n: n[0].x0):
+        if a.x0 >= until:
+            break
+        if a.x0 >= end.x1 + _JOIN_MIN * end.em and a.x0 - edge < limit * end.em:
+            edge = max(edge, a.x1)
+    return edge
 
 
 def in_pieces(unit, first: int, last: int, stop: int) -> Optional[bool]:
@@ -523,12 +589,19 @@ def make_edits(unit, start: int, end: int, target: str
     pieces = []
     for first, last, a, b in view.segments(start, end):
         line = view.locate(first, last)[0][0] if view.lines else None
+        shift = -first
         if line is None or not line.mixed:
             at = line.cells[0].phys if line else first
-            line = _settle(unit, first, at, at + last - first)
+            own = [(at, at + last - first)]
+            row = row_of(unit, *own[0])
+            line = _settle(unit, row[0][0] if len(row) > 1 else first, row)
+            if line is not None:
+                shift += sum(q - p for p, q in row if p < at)
+            else:
+                line = _settle(unit, first, own)
             if line is None:
                 return [], SCATTERED
-        pieces.append((line, a - first, b - first))
+        pieces.append((line, a + shift, b + shift))
     if not pieces:
         return [], "no real character in the span"
 
@@ -574,7 +647,7 @@ def _find_tail(unit, e: LineEdit) -> None:
             continue
         edge = max(edge, far)
         if atom is None:
-            last = i
+            last = i if last is None else min(last, i) if rtl else max(last, i)
         else:
             e.attached.append(atom)
     if last is None:
@@ -589,22 +662,58 @@ def _neighbours(unit, axis, offset: float, em: float) -> List[Tuple[_Atom, float
     they must be to belong there: exponents and indices, and symbols whose font
     does not say which letters they are, frequent in formulas.
     """
-    if unit.atoms is None:
-        placed = (_place(unit, _Atom(i, 0, 0)) for i in range(len(unit.ops)))
-        unit.atoms = sorted((a for a in placed if a.axis), key=lambda a: a.perp)
     out = []
-    first = bisect_left(unit.atoms, offset - _RAISED_EM * em, key=lambda a: a.perp)
-    for a in unit.atoms[first:]:
-        if a.perp > offset + _RAISED_EM * em:
-            break
-        if abs(a.axis[0] - axis[0]) + abs(a.axis[1] - axis[1]) > 1e-3:
-            continue
+    for a in _around(unit, axis, offset, _RAISED_EM * em):
         if abs(a.perp - offset) > max(0.1, em * 0.04):
             if a.em < _RAISED_SIZE * em:
                 out.append((a, _RAISED_GAP))
         elif not unit.ops[a.op].text:
             out.append((a, _JOIN_MAX))
     return out
+
+
+def _around(unit, axis, offset: float, reach: float):
+    """The blocks of the unit whose baseline is within `reach` of this one."""
+    if unit.atoms is None:
+        placed = (_place(unit, _Atom(i, 0, 0)) for i in range(len(unit.ops)))
+        unit.atoms = sorted((a for a in placed if a.axis), key=lambda a: a.perp)
+    first = bisect_left(unit.atoms, offset - reach, key=lambda a: a.perp)
+    for a in unit.atoms[first:]:
+        if a.perp > offset + reach:
+            break
+        if abs(a.axis[0] - axis[0]) + abs(a.axis[1] - axis[1]) < 1e-3:
+            yield a
+
+
+def clearance(unit, axis, offset: float, em: float, edge: float,
+              rtl: bool = False) -> Optional[float]:
+    """
+    Distance from the abscissa `edge` to the next text a longer line would hit,
+    None if there is none. Two columns are seldom level: what matters is that
+    the letters would touch, not that the lines match.
+    """
+    best = None
+    for a in _around(unit, axis, offset, 2.5 * em):
+        text = unit.ops[a.op].text
+        if text and not text.strip():
+            continue
+        shared = min(offset + _INK_TOP * em, a.perp + _INK_TOP * a.em) \
+            - max(offset - _INK_BOTTOM * em, a.perp - _INK_BOTTOM * a.em)
+        if shared <= 0.15 * min(em, a.em):
+            continue
+        gap = edge - a.x1 if rtl else a.x0 - edge
+        if gap >= -0.05 * em and (best is None or gap < best):
+            best = gap
+    return None if best is None else max(0.0, best)
+
+
+def gap_after(unit, first: int, last: int) -> Optional[float]:
+    """The same, past the end of unit.text[first:last]."""
+    atoms = [a for a in _atoms(unit, first, last) if a.axis]
+    if not atoms:
+        return None
+    end = max(atoms, key=lambda a: a.x1)
+    return clearance(unit, end.axis, end.perp, end.em, end.x1)
 
 
 # --------------------------------------------------------------------------
@@ -790,6 +899,9 @@ def share_room(unit, edits: Sequence[LineEdit]) -> None:
     growing.sort(key=lambda g: g[0].lo, reverse=edits[0].line.rtl)
     for e, delta in growing:
         e.room = left
+        if e.gap is not None and not e.tail:
+            # The blank at the end of the line shrinks with every push before it
+            e.gap = min(e.gap, left + 0.35 * e.em)
         if delta <= left:
             left -= delta
 

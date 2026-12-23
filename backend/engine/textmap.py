@@ -176,7 +176,8 @@ class ContentUnit:
     # same thing until a right-to-left script shows up. See engine/layout.py.
     view: Optional[View] = None
     palette: Optional[List[int]] = None     # see layout._palette
-    atoms: Optional[list] = None            # see layout._neighbours
+    atoms: Optional[list] = None            # see layout._around
+    rows: Optional[dict] = None             # see layout.row_of
 
 
 def _to_bytes(obj) -> bytes:

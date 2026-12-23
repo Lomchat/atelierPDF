@@ -1560,6 +1560,7 @@ async function applyEdits() {
       ? 'diff' : (doc && doc.has_output ? 'compare' : 'before');
     if (own && own.touched_pages && own.touched_pages.length &&
         !own.touched_pages.includes(S.page)) S.page = own.touched_pages[0];
+    if (own && (own.overlaps || []).length) S.page = own.overlaps[0].page;
 
     renderWarnings(); renderMapList(); setDocMeta();
     centerWipeOnChange();
@@ -1573,6 +1574,8 @@ async function applyEdits() {
     const where = many ? ` across ${agg.modified} document${plural(agg.modified)}` : '';
     if (agg.notdef.length)
       toast(`${agg.notdef.length} character${plural(agg.notdef.length)} come out as empty boxes — see the report.`, true);
+    else if (agg.overlaps.length)
+      toast(`New text is drawn over other text in ${agg.overlaps.length} place${plural(agg.overlaps.length)} — see the report.`, true);
     else if (!agg.applied)
       toast('No match to replace.', true);
     else if (agg.severity === 'exact')
@@ -1596,7 +1599,7 @@ const SEV_RANK = { exact: 0, negligible: 1, drift: 2 };
 function aggregate() {
   const a = {
     applied: 0, refused: 0, modified: 0, docs: 0, untouched: [],
-    strategy_counts: {}, fit_counts: {}, repairs: [], notdef: [], refusedList: [],
+    strategy_counts: {}, fit_counts: {}, repairs: [], notdef: [], overlaps: [], refusedList: [],
     severity: 'exact', unexpected_total: 0, pages: 0, pages_drifting: 0,
     integrity: 1, perDoc: [],
   };
@@ -1613,6 +1616,7 @@ function aggregate() {
       a.fit_counts[k] = (a.fit_counts[k] || 0) + o.fit_counts[k];
     for (const r of (o.repairs || [])) a.repairs.push({ ...r, doc: d.filename });
     for (const n of (o.notdef || [])) a.notdef.push({ ...n, doc: d.filename });
+    for (const n of (o.overlaps || [])) a.overlaps.push({ ...n, doc: d.filename });
     const v = o.verification;
     if (v) {
       a.unexpected_total += v.unexpected_total || 0;
@@ -1724,6 +1728,14 @@ function renderReport(out) {
        outside the replaced zones.`],
   };
   let [cls, label, note] = SEAL[sev] || SEAL.drift;
+  /* The pixels cannot tell: text running over its neighbour does so inside the
+     zone that was expected to change. */
+  const over = out.overlaps || [];
+  if (over.length) {
+    cls = ' bad';
+    label = 'Text over text';
+    note = `New text is drawn over other text in ${over.length} place${plural(over.length)}.`;
+  }
   if ((out.notdef || []).length) {
     cls = ' bad';
     label = 'Characters with no outline';
@@ -1733,7 +1745,9 @@ function renderReport(out) {
 
   let html = `
     <div class="seal${cls}">
-      <div class="seal-score">${score}<span style="font-size:14px">%</span></div>
+      <div class="seal-score">${over.length || (out.notdef || []).length
+        ? '✕'      // the pixel score says nothing about these two defects
+        : `${score}<span style="font-size:14px">%</span>`}</div>
       <div>
         <div class="seal-label">${label}</div>
         <div class="seal-sub">${note}${pushed && sev !== 'exact'
@@ -1770,6 +1784,18 @@ function renderReport(out) {
         <span class="mono">${esc(chars)}</span> but draws no outline for it:
         those characters would come out as empty boxes. Upload the original font
         file, or uncheck those matches.</div>
+    </div>`;
+  }
+
+  if (over.length) {
+    html += `<div class="repair bad">
+      <div class="repair-k">⚠ ${over.length} overlap${plural(over.length)}</div>
+      <div class="repair-v">${over.slice(0, 6).map(e =>
+        `<div>${S.docs.length > 1 ? `${esc(e.doc)} · ` : ''}p.${e.page + 1}${e.new
+          ? ` — <bdi class="mono">${esc(e.old)}</bdi> → <bdi class="mono">${esc(e.new)}</bdi>` : ''}</div>`).join('')}
+        ${over.length > 6 ? `<div>… and ${over.length - 6} more</div>` : ''}
+        Framed in red in the Verify tab. Shorten the text, or set its width to
+        “${esc(FIT_LABELS.fit)}”.</div>
     </div>`;
   }
 

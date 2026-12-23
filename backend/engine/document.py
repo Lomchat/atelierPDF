@@ -38,7 +38,8 @@ from .surgery import (_GAP_EM_THRESHOLD, ALIGNE, AUTO, EXACT, FIT, MOTS, PUSH, R
                       Replacement, ReplacementResult, apply_replacements,
                       plan_replacement)
 from .textmap import ContentUnit, build_units
-from .verify import collect_boxes, new_notdef, search_rects, verify_documents, new_outside_page
+from .verify import (collect_boxes, new_notdef, new_outside_page, new_overlaps,
+                     search_rects, verify_documents)
 
 CONTEXT_RADIUS = 46
 MAX_MATCHES = 4000
@@ -175,6 +176,9 @@ class Outcome:
     # Blank boxes that appeared. Blind spot of pixel verification: they crop up
     # right where a change is expected, hence inside the mask.
     notdef: List[dict] = field(default_factory=list)
+    # Text newly drawn over other text. Same blind spot: it happens on the rest
+    # of a line, which is masked as soon as a replacement may push it.
+    overlaps: List[dict] = field(default_factory=list)
     # Expected modification regions, per page. Kept so that the control image
     # shows *exactly* the mask that was used for verification: two different
     # masks would give two different verdicts.
@@ -187,6 +191,7 @@ class Outcome:
             "refused": self.refused, "strategy_counts": self.strategy_counts,
             "fit_counts": self.fit_counts, "touched_pages": self.touched_pages,
             "notdef": self.notdef,
+            "overlaps": self.overlaps,
             "page_boxes": {str(k): v for k, v in self.page_boxes.items()},
         }
 
@@ -306,7 +311,7 @@ def page_geometry(page) -> PageGeometry:
 # --------------------------------------------------------------------------
 
 
-def space_on_line(edit: layout.LineEdit, page, geom: PageGeometry
+def space_on_line(unit: ContentUnit, edit: layout.LineEdit, page, geom: PageGeometry
                   ) -> Tuple[Optional[float], float]:
     """
     (blank next to the text, room for the line to grow) for a line laid out
@@ -334,6 +339,11 @@ def space_on_line(edit: layout.LineEdit, page, geom: PageGeometry
         far = edge[2]
         stops = [w[0] - far for w in others if w[0] >= far - 0.5]
         margin = geom.right_limit - far
+    lo, hi = tail or (edit.x0, edit.x1)
+    clear = layout.clearance(unit, line.axis, line.offset, edit.em,
+                             lo if line.rtl else hi, line.rtl)
+    if clear is not None:
+        stops.append(clear)
     # We stay clear of a neighbour, by a little more than a space.
     blank = min(stops) if stops else None
     room = margin if blank is None else blank - 0.35 * edit.em
@@ -695,7 +705,7 @@ def analyze(pdf_bytes: bytes, finders: Sequence[Finder],
             else:
                 edits, _why = layout.make_edits(h.unit, h.start, h.end, h.raw)
                 if edits:
-                    gap, room = space_on_line(edits[0], fdoc[h.unit.page_number],
+                    gap, room = space_on_line(h.unit, edits[0], fdoc[h.unit.page_number],
                                               geoms[h.unit.page_number])
 
         occ = Occurrence(
@@ -929,6 +939,7 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
     edits_of = {rep.ident: rep.edits for reps in by_unit.values() for rep in reps
                 if rep.edits is not None}
     zones: Dict[str, List[List[float]]] = {}
+    reach: Dict[str, List[List[float]]] = {}      # all that each one may touch
     try:
         before = fitz.open(stream=pdf_bytes, filetype="pdf")
         after = fitz.open(stream=out_bytes, filetype="pdf")
@@ -946,7 +957,9 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
                     for b in [baseline_box(e.line, e.extent[0] - 1.0, e.extent[1] + 1.0,
                                            e.em, before[pno])] if b]
                 box.extend(zones[r.ident])
+                reach[r.ident] = zones[r.ident]
                 continue
+            first = len(box)
 
             # The expected region is computed, not searched for: we project the
             # original box lengthened by the advance width delta. Searching for
@@ -968,6 +981,7 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
             # it is intended, hence expected, hence masked.
             if r.reflow and bbox and pno in geoms:
                 box.append(geoms[pno].line_box(bbox))
+            reach[r.ident] = box[first:]
         before.close()
         after.close()
     except Exception:
@@ -1011,11 +1025,40 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
             verification["acceptable"] = False
             verification["notdef_total"] = len(tofu)
 
+    overlaps: List[dict] = []
+    if verify and page_boxes:
+        try:
+            overlaps = new_overlaps(pdf_bytes, out_bytes, sorted(page_boxes))
+        except Exception as exc:
+            verification = verification or {}
+            verification.update(acceptable=False, error="Overlap verification failed: %s" % exc)
+    if overlaps:
+        _attribute_overlaps(overlaps, results, reach)
+        verification = verification or {}
+        verification.update(acceptable=False, severity="drift",
+                            overlap_total=len(overlaps))
+
     outcome = _summarize(results, repairs, verification, out_bytes,
                          sorted(page_boxes.keys()))
     outcome.page_boxes = page_boxes
     outcome.notdef = tofu
+    outcome.overlaps = overlaps
     return outcome
+
+
+def _attribute_overlaps(overlaps: List[dict], results: List[dict],
+                        reach: Dict[str, List[List[float]]]) -> None:
+    """Attaches each overlap to the replacement behind it, the closest one."""
+    for e in overlaps:
+        x, y = (e["bbox"][0] + e["bbox"][2]) / 2.0, (e["bbox"][1] + e["bbox"][3]) / 2.0
+        near = [(min(b[2] - b[0] for b in reach[r["id"]]), n) for n, r in enumerate(results)
+                if r["ok"] and r["page"] == e["page"]
+                and any(b[0] - 3 <= x <= b[2] + 3 and b[1] - 3 <= y <= b[3] + 3
+                        for b in reach.get(r["id"], ()))]
+        if near:
+            r = results[min(near)[1]]
+            r["overlaps"] = True
+            e.update(result_id=r["id"], old=r["old"], new=r["new"])
 
 
 def _attribute_notdef(tofu: List[dict], results: List[dict],
@@ -1079,8 +1122,11 @@ def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], fdoc, geoms
     """
     groups: Dict[tuple, List[int]] = {}       # line -> its replacements
     for n, (h, _target) in enumerate(wanted):
-        for first, _last, _a, _b in h.unit.view.segments(h.start, h.end):
-            groups.setdefault((h.unit.unit_id, first), []).append(n)
+        for first, last, _a, _b in h.unit.view.segments(h.start, h.end):
+            row = layout.row_of(h.unit, first, last)[0][0]
+            members = groups.setdefault((h.unit.unit_id, row), [])
+            if n not in members[-1:]:
+                members.append(n)
 
     links: Dict[int, List[List[int]]] = {}
     for members in groups.values():
@@ -1129,8 +1175,13 @@ def _cut_off(h: _Hit, fdoc, geoms) -> bool:
     # the next column, or a piece too far to be joined. Pushing would reach it.
     # With nothing to push and a wide blank, the text already stays inside it.
     gap, _room = geoms[pno].measure(bbox)
-    if gap is None or follows is not None:
-        return gap is not None
+    near = layout.gap_after(h.unit, first, stop)
+    if gap is None and near is None:
+        return False
+    # Either there is something to push, or surgery.py would see more room than
+    # there is: it only knows the words that are exactly level.
+    if follows is not None or gap is None or (near is not None and near < gap - 1.0):
+        return True
     op = next(h.unit.ops[r.op_index] for r in h.unit.char_refs[first:last] if r)
     return gap < _GAP_EM_THRESHOLD * op.fsize * layout.unit_length(op)
 
@@ -1145,7 +1196,7 @@ def _laid_out(h: _Hit, target: str, made, fdoc, geoms, taken, fit: str,
     pno = h.unit.page_number
     for e in edits:
         if pno in geoms:
-            e.gap, e.room = space_on_line(e, fdoc[pno], geoms[pno])
+            e.gap, e.room = space_on_line(h.unit, e, fdoc[pno], geoms[pno])
     hangs_right = bool(edits) and edits[0].line.rtl
     return Replacement(
         unit_id=h.unit.unit_id, start=0, end=0, new_text=target, old_text=h.raw,
