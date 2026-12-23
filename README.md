@@ -154,7 +154,8 @@ git-ignored and purged after three hours.
 
 ### Deployment
 
-`deploy/` contains a systemd unit and an Apache virtual host used in production.
+`deploy/` contains the systemd unit and the Caddy block used in production, and an
+Apache virtual host for those who prefer it.
 Adjust the paths and the host name.
 
 ```bash
