@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import fitz
 import pikepdf
 
-from . import layout
+from . import layout, links
 from .bidi import has_rtl
 from .dates import DateMatch, apply_rule, find_dates, resolve_ambiguity
 from .fontrepair import FontLibrary, repair_font
@@ -179,6 +179,9 @@ class Outcome:
     # Text newly drawn over other text. Same blind spot: it happens on the rest
     # of a line, which is masked as soon as a replacement may push it.
     overlaps: List[dict] = field(default_factory=list)
+    # Links whose target followed the text: {page, old, new}. No `new`: the text
+    # changed but the link still opens the old address.
+    links: List[dict] = field(default_factory=list)
     # Expected modification regions, per page. Kept so that the control image
     # shows *exactly* the mask that was used for verification: two different
     # masks would give two different verdicts.
@@ -192,6 +195,7 @@ class Outcome:
             "fit_counts": self.fit_counts, "touched_pages": self.touched_pages,
             "notdef": self.notdef,
             "overlaps": self.overlaps,
+            "links": self.links,
             "page_boxes": {str(k): v for k, v in self.page_boxes.items()},
         }
 
@@ -917,11 +921,14 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
                 results.append(d)
         return _summarize(results, [], None, None)
 
+    # Before anything moves: which link lies on which text
+    targets = links.collect(pdf, lambda pno, rect: _to_render(fdoc[pno], rect))
     all_results: List[ReplacementResult] = []
     for uid, reps in by_unit.items():
         res, _changed = apply_replacements(pdf, unit_by_id[uid], reps)
         all_results.extend(res)
         _stretch_links(pdf, unit_by_id[uid], reps)
+    followed = _follow_links(targets, wanted, all_results, boxes, fdoc)
 
     buf = io.BytesIO()
     pdf.save(buf, linearize=False)
@@ -1038,6 +1045,7 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
     outcome.page_boxes = page_boxes
     outcome.notdef = tofu
     outcome.overlaps = overlaps
+    outcome.links = followed
     return outcome
 
 
@@ -1309,6 +1317,57 @@ def _stretch_links(pdf: pikepdf.Pdf, unit: ContentUnit, reps: Sequence[Replaceme
                         del annot["/QuadPoints"]        # the rectangle takes over
     except Exception:
         pass          # a malformed annotation is no reason to refuse the document
+
+
+def _to_render(page, rect: Sequence[float]) -> Tuple[float, float, float, float]:
+    r = (fitz.Rect(rect).normalize() * _page_transform(page)).normalize()
+    return r.x0, r.y0, r.x1, r.y1
+
+
+def _follow_links(targets, wanted: Sequence[Tuple[_Hit, str]],
+                  results: Sequence[ReplacementResult],
+                  boxes: Dict[str, List[float]], fdoc) -> List[dict]:
+    """Changes the target of the links to the addresses that were replaced."""
+    if not targets:
+        return []
+    done = {r.ident for r in results if r.ok}
+    # A replacement may cover part of an address, and an address hold several of
+    # them: each line is looked at as a whole.
+    lines: List[list] = []                 # [unit, start, end, hits]
+    for h, target in wanted:
+        if h.ident not in done:
+            continue
+        parts = h.unit.view.segments(h.start, h.end)
+        start, end = parts[0][0], parts[-1][1]
+        if lines and lines[-1][0] is h.unit and start < lines[-1][2]:
+            lines[-1][2] = max(lines[-1][2], end)
+            lines[-1][3].append((h, target))
+        else:
+            lines.append([h.unit, start, end, [(h, target)]])
+
+    swaps = []
+    for unit, start, end, hits in lines:
+        hits.sort(key=lambda t: t[0].start)
+        for n, old, new in links.swaps_of(
+                unit.view.text[start:end],
+                [(h.start - start, h.end - start, target) for h, target in hits]):
+            swaps.append(links.Swap(unit.page_number, boxes.get(hits[n][0].ident), old, new))
+        for h, target in hits:
+            # "old.com" replaced inside "me@old.com": the site has moved as well
+            pair = [links.addresses(t.strip()) for t in (h.raw, target)]
+            if all(len(p) == 1 and p[0][2].text == t.strip()
+                   for p, t in zip(pair, (h.raw, target))):
+                swaps.append(links.Swap(unit.page_number, None, pair[0][0][2], pair[1][0][2]))
+    if not swaps:
+        return []
+
+    def text_under(link) -> str:
+        if link.box is None:
+            return ""
+        page = fdoc[link.page]
+        return page.get_textbox(fitz.Rect(link.box) * page.derotation_matrix)
+
+    return links.update(targets, swaps, text_under)
 
 
 def _to_repair(u, rep, r: ReplacementResult) -> List[Tuple[FontInfo, set]]:

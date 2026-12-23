@@ -1599,7 +1599,7 @@ const SEV_RANK = { exact: 0, negligible: 1, drift: 2 };
 function aggregate() {
   const a = {
     applied: 0, refused: 0, modified: 0, docs: 0, untouched: [],
-    strategy_counts: {}, fit_counts: {}, repairs: [], notdef: [], overlaps: [], refusedList: [],
+    strategy_counts: {}, fit_counts: {}, repairs: [], notdef: [], overlaps: [], links: [], refusedList: [],
     severity: 'exact', unexpected_total: 0, pages: 0, pages_drifting: 0,
     integrity: 1, perDoc: [],
   };
@@ -1617,6 +1617,7 @@ function aggregate() {
     for (const r of (o.repairs || [])) a.repairs.push({ ...r, doc: d.filename });
     for (const n of (o.notdef || [])) a.notdef.push({ ...n, doc: d.filename });
     for (const n of (o.overlaps || [])) a.overlaps.push({ ...n, doc: d.filename });
+    for (const n of (o.links || [])) a.links.push({ ...n, doc: d.filename });
     const v = o.verification;
     if (v) {
       a.unexpected_total += v.unexpected_total || 0;
@@ -1812,6 +1813,22 @@ function renderReport(out) {
         unchanged and left out of the archive:
         ${esc(out.untouched.join(', '))}.</div></div>`;
   }
+
+  /* A link has an address one reads and an address it opens. */
+  const linkBox = (list, bad, title, note) => {
+    if (!list.length) return '';
+    const seen = [...new Map(list.map(l => [`${l.old}\n${l.new}`, l])).values()];
+    return `<div class="repair${bad ? ' bad' : ''}">
+      <div class="repair-k">${title}</div>
+      <div class="repair-v">${seen.slice(0, 4).map(l =>
+        `<div class="mono" style="overflow-wrap:anywhere">${esc(l.old)}${l.new ? ` → ${esc(l.new)}` : ''}</div>`).join('')}
+        ${seen.length > 4 ? `<div>… and ${seen.length - 4} more</div>` : ''}${note}</div></div>`;
+  };
+  const moved = (out.links || []).filter(l => l.new);
+  const stale = (out.links || []).filter(l => !l.new);
+  html += linkBox(moved, false, `✓ ${moved.length} link${plural(moved.length)} updated`, '');
+  html += linkBox(stale, true, `⚠ ${stale.length} link${plural(stale.length)} not updated`,
+    'The text changed, but clicking it still opens this address.');
 
   for (const r of (out.repairs || [])) {
     html += `<div class="repair${r.ok ? '' : ' bad'}">

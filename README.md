@@ -88,6 +88,14 @@ the edge of its own column. An amount or a column title aligned on its right edg
 stays aligned there and grows to the left, a centred title stays centred, and
 underlines and clickable areas follow the words they belong to.
 
+### Links
+
+A link has the address one reads and the address it opens. Replacing a web or
+e-mail address or a phone number changes both, in every link that leads there,
+"Write to us" buttons and bookmarks included. The path and the parameters are kept.
+A link laid on ordinary words keeps its target, and one that goes through a tracker
+cannot follow: the report lists what changed and what still opens the old address.
+
 ### Hebrew and mixed-direction lines
 
 A PDF stores what is drawn, from left to right, so a Hebrew word sits in the file
