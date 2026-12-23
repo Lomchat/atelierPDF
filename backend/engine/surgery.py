@@ -355,6 +355,11 @@ class _InstrBuilder:
         self.instead = ([tag, pikepdf.Dictionary(rest)], pikepdf.Operator("BDC"))
         self.dirty = True
 
+    def set_operands(self, operands: list) -> None:
+        """Replaces the operands of an instruction that draws no text."""
+        self.instead = (operands, pikepdf.Operator(self.operator))
+        self.dirty = True
+
     # -- emission --------------------------------------------------------
 
     def emit(self) -> List[Tuple[list, pikepdf.Operator]]:

@@ -322,11 +322,17 @@ def space_on_line(unit: ContentUnit, edit: layout.LineEdit, page, geom: PageGeom
     if box is None:
         return None, 0.0
     edge = baseline_box(line, *tail, edit.em, page) if tail else box
-    # On a slanted line the page measurements below mean nothing: no room, the
-    # text is condensed in place.
+    # On a line that does not run across the page as displayed, the measurements
+    # below mean nothing. What is written in the same direction still does.
     m, (ux, uy) = _page_transform(page), line.axis
     if ux * m.a + uy * m.c <= 0 or abs(ux * m.b + uy * m.d) > 1e-3:
-        return 0.0, 0.0
+        lo, hi = tail or (edit.x0, edit.x1)
+        clear = layout.clearance(unit, line.axis, line.offset, edit.em,
+                                 lo if edit.left else hi, edit.left)
+        start, end = layout.text_limits(unit, line.axis)
+        room = (lo - start if edit.left else end - hi) if clear is None \
+            else clear - layout.CLEAR_EM * edit.em
+        return (0.0 if tail else clear), max(0.0, room)
 
     cy = (box[1] + box[3]) / 2.0
     others = [w for w in geom.words if w[1] < cy < w[3]]
@@ -915,6 +921,7 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
     for uid, reps in by_unit.items():
         res, _changed = apply_replacements(pdf, unit_by_id[uid], reps)
         all_results.extend(res)
+        _stretch_links(pdf, unit_by_id[uid], reps)
 
     buf = io.BytesIO()
     pdf.save(buf, linearize=False)
@@ -1130,16 +1137,24 @@ def _in_place(h: _Hit, target: str, bbox: Optional[Sequence[float]], fdoc, geoms
         ident=h.ident, gap_after=gap, room=room)
 
 
-def _falls_short(h: _Hit, rep: Replacement) -> bool:
-    """Would surgery.py condense the text, or refuse it for want of a space?"""
+def _falls_short(h: _Hit, rep: Replacement, page) -> bool:
+    """
+    Is there more to do than editing the string? A text to condense, one that is
+    aligned on something else than its start, an underline to stretch...
+    """
     res = plan_replacement(h.unit, rep)
     if not res.ok and all(c.isspace() for c in res.missing_glyphs):
         # A blank needs no glyph when the line is laid out: it is a distance.
         return True
     if res.strategy == ALIGNE or rep.fit != AUTO:
         return False
-    return (res.scaled is not None and res.scaled < 0.97) \
-        or layout.hangs_right(h.unit, *h.plain)
+    if res.scaled is not None and res.scaled < 0.97:
+        return True
+    line = layout.line_extent(h.unit, *h.plain)
+    return line is not None and (
+        layout.alignment(h.unit, line.axis, line.perp, line.ink0, line.ink1,
+                         _page_middle(h.unit, page)) != "left"
+        or bool(layout.underlines(h.unit, line.perp, line.em, line.x0, line.x1)))
 
 
 def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], simple: Dict[str, Replacement],
@@ -1183,7 +1198,8 @@ def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], simple: Dict[str, Replaceme
         # the whole; one alone can often be made where it stands.
         if not forced and len(group) == 1 and not (
                 _cut_off(group[0][0], fdoc, geoms)
-                or _falls_short(group[0][0], simple[group[0][0].ident])):
+                or _falls_short(group[0][0], simple[group[0][0].ident],
+                                fdoc[group[0][0].unit.page_number])):
             continue
         made = {h.ident: layout.make_edits(h.unit, h.start, h.end, target)
                 for h, target in group}
@@ -1239,25 +1255,60 @@ def _laid_out(h: _Hit, target: str, made, fdoc, geoms, taken, fit: str,
         ident=h.ident, edits=edits, refusal=refusal)
 
 
+def _page_middle(unit: ContentUnit, page) -> Optional[float]:
+    """Middle of the page along a horizontal line, in the space of the stream."""
+    m = _page_transform(page)
+    if m is None or abs(m.a) < 1e-6 or abs(m.b) > 1e-6:
+        return None
+    return (page.rect.width / 2.0 - m.e) / m.a
+
+
 def _choose_side(unit: ContentUnit, e: layout.LineEdit, page, geom: PageGeometry) -> None:
     """Which way a replacement grows, and how far it can."""
     e.near, e.free = space_on_line(unit, e, page, geom)
-    if e.line.rtl:
-        return
     lo, hi = layout.ink_extent(e)
-    short = hi - lo < 0.4 * max(1.0, geom.right_limit - min((w[0] for w in geom.words),
-                                                            default=0.0))
-    if not short:
-        return
-    # A text hangs from its right edge when others end there too, or when it is
-    # stuck against something on that side with all the room on the other.
     layout.turn(e)
     near, free = space_on_line(unit, e, page, geom)
-    if layout.flush_right(unit, e.line.axis, e.line.offset, lo, hi) \
-            or (e.free < 1.5 * e.em and free > max(3.0 * e.em, e.free)):
-        e.near, e.free = near, free
-    else:
+    layout.turn(e)
+    # Alone on its line, a text may be centred on the page.
+    alone = layout.clearance(unit, e.line.axis, e.line.offset, e.em, lo, True) is None \
+        and layout.clearance(unit, e.line.axis, e.line.offset, e.em, hi) is None
+    how = layout.alignment(unit, e.line.axis, e.line.offset, lo, hi,
+                           _page_middle(unit, page) if alone else None)
+    if how == "center":
+        e.centred, e.near, e.free = True, None if not e.tail else 0.0, 2.0 * min(e.free, free)
+        return
+    if e.line.rtl:
+        return
+    # It also hangs from the right when it is stuck against something on that
+    # side with all the room on the other.
+    short = hi - lo < 0.4 * max(1.0, geom.right_limit - min((w[0] for w in geom.words),
+                                                            default=0.0))
+    if how == "right" or (short and e.free < 1.5 * e.em and free > max(3.0 * e.em, e.free)):
         layout.turn(e)
+        e.near, e.free = near, free
+
+
+def _stretch_links(pdf: pikepdf.Pdf, unit: ContentUnit, reps: Sequence[Replacement]) -> None:
+    """The clickable area of a link follows its text."""
+    lines = {e.line.start: e for rep in reps for e in rep.edits or () if e.edges}
+    if unit.kind != "page" or not lines:
+        return
+    try:
+        for annot in pdf.pages[unit.page_number].obj.get("/Annots") or ():
+            if str(annot.get("/Subtype")) != "/Link":
+                continue
+            x0, y0, x1, y1 = (float(v) for v in annot.Rect)
+            for e in lines.values():
+                if e.line.axis[0] < 0.999 or not min(y0, y1) < e.line.offset < max(y0, y1):
+                    continue
+                found = layout.moved_edges(e, min(x0, x1), max(x0, x1), 3.0)
+                if found:
+                    annot.Rect = pikepdf.Array([round(found[0], 3), y0, round(found[1], 3), y1])
+                    if "/QuadPoints" in annot:
+                        del annot["/QuadPoints"]        # the rectangle takes over
+    except Exception:
+        pass          # a malformed annotation is no reason to refuse the document
 
 
 def _to_repair(u, rep, r: ReplacementResult) -> List[Tuple[FontInfo, set]]:

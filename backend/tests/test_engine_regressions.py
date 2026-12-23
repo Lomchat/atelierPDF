@@ -250,3 +250,35 @@ def test_a_space_needs_no_glyph():
     result = process(raw, [Finder(id='a', query='untold', replace='not told')])
     assert result.applied == 1 and result.verification['acceptable']
     assert text_of(result.pdf_bytes).split() == ['not', 'told']
+
+
+def test_a_centred_title_stays_centred():
+    width = fitz.get_text_length('Contract', fontsize=11)
+    raw = make_pdf([(297.5 - width / 2, 100, 'Contract', False),
+                    (72, 140, 'Some text of the page, aligned on the left as usual', False)])
+    result = process(raw, [Finder(id='a', query='Contract', replace='Framework contract')])
+    assert result.applied == 1 and result.verification['severity'] == 'exact'
+    with fitz.open(stream=result.pdf_bytes, filetype='pdf') as doc:
+        title = [w for w in doc[0].get_text('words') if w[1] < 105]
+    assert (title[0][0] + title[-1][2]) / 2 == pytest.approx(297.5, abs=0.2)
+
+
+def test_underline_and_link_follow_the_text():
+    length = lambda t: fitz.get_text_length(t, fontsize=11)
+    x = 72 + length('Contact: ')
+    raw = make_pdf([(72, 100, 'Contact: ', False), (x, 100, 'Jean', False),
+                    (x + length('Jean'), 100, ', manager', False)])
+    with fitz.open(stream=raw, filetype='pdf') as doc:
+        page = doc[0]
+        page.draw_rect(fitz.Rect(x, 101.5, x + length('Jean'), 102.2), fill=(0, 0, 0), width=0)
+        page.insert_link({'kind': fitz.LINK_URI, 'uri': 'https://example.com',
+                          'from': fitz.Rect(x, 90, x + length('Jean'), 104)})
+        raw = doc.tobytes()
+    result = process(raw, [Finder(id='a', query='Jean', replace='Christophe-Alexandre')])
+    assert result.applied == 1 and result.verification['acceptable']
+    end = x + length('Christophe-Alexandre')
+    with fitz.open(stream=result.pdf_bytes, filetype='pdf') as doc:
+        line = [d['rect'] for d in doc[0].get_drawings()]
+        link = doc[0].get_links()[0]['from']
+    assert [round(line[0].x0), round(line[0].x1)] == [round(x), round(end)]
+    assert [round(link.x0), round(link.x1)] == [round(x), round(end)]

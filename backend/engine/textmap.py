@@ -158,6 +158,17 @@ class CharRef:
 
 
 @dataclass
+class Rule:
+    """A thin horizontal stroke, in user space: an underline, maybe."""
+
+    instrs: Tuple[int, ...]       # the rectangle, or the two ends of the line
+    x0: float
+    x1: float
+    y: float
+    ctm: Matrix
+
+
+@dataclass
 class ContentUnit:
     """A parsed content stream: page or form XObject."""
 
@@ -172,6 +183,7 @@ class ContentUnit:
     instance_count: int = 1         # number of times the unit is drawn
     parse_error: Optional[str] = None
     moves: int = 0                  # explicit positionings met so far
+    rules: List[Rule] = field(default_factory=list)     # possible underlines
     # The text in reading order. `text` above is in drawing order, which is the
     # same thing until a right-to-left script shows up. See engine/layout.py.
     view: Optional[View] = None
@@ -196,6 +208,29 @@ def _f(obj, default=0.0) -> float:
         return float(obj)
     except Exception:
         return default
+
+
+_END_OF_PATH = {"f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "n"}
+
+
+def _thin_rules(path: List[Tuple[int, str, tuple]], ctm: Matrix, stroked: bool) -> List[Rule]:
+    """The strokes of a painted path that could underline a text."""
+    a, b, c, d, e, f = ctm
+    if abs(b) > 1e-6 or abs(c) > 1e-6 or abs(a) < 1e-6 or any(p[1] == "W" for p in path):
+        return []
+    path = [p for p in path if p[1] != "h"]         # closing changes nothing here
+    out = []
+    if stroked and [p[1] for p in path] == ["m", "l"]:
+        (i, _m, p), (j, _l, q) = path
+        if len(p) == len(q) == 2 and abs(p[1] - q[1]) * abs(d) < 0.1:
+            x = sorted((p[0] * a + e, q[0] * a + e))
+            out.append(Rule((i, j), x[0], x[1], p[1] * d + f, ctm))
+    elif not stroked and all(p[1] == "re" and len(p[2]) == 4 for p in path):
+        for i, _re, (x, y, w, h) in path:
+            if abs(h * d) < 2.5:
+                xs = sorted((x * a + e, (x + w) * a + e))
+                out.append(Rule((i,), xs[0], xs[1], (y + h / 2.0) * d + f, ctm))
+    return [r for r in out if r.x1 - r.x0 > 3.0]
 
 
 def _has_actual_text(ins) -> bool:
@@ -267,6 +302,7 @@ class ContentWalker:
         tm: Matrix = IDENTITY      # text matrix
         tlm: Matrix = IDENTITY     # line-start matrix
         marked: List[Optional[int]] = []   # open marked-content sequences
+        path: List[Tuple[int, str, tuple]] = []    # current path, for the rules
 
         for idx, ins in enumerate(instrs):
             op = str(ins.operator)
@@ -285,6 +321,18 @@ class ContentWalker:
 
             if op == "cm" and len(ops) >= 6:
                 ctm = mat_mul(tuple(_f(x) for x in ops[:6]), ctm)
+                continue
+
+            if op in ("re", "m", "l"):
+                path.append((idx, op, tuple(_f(x) for x in ops)))
+                continue
+            if op in ("f", "F", "f*", "B", "B*", "S", "s"):
+                unit.rules += _thin_rules(path, ctm, stroked=op in ("S", "s"))
+            if op in _END_OF_PATH:
+                path = []
+                continue
+            if op in ("c", "v", "y", "h", "W", "W*"):
+                path.append((idx, op, ()))
                 continue
 
             if op in ("BDC", "BMC"):

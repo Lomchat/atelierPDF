@@ -84,8 +84,9 @@ every piece that follows, exponents and symbols included.
 When a line is full, crushing the new word alone would show. The whole line takes
 its share instead, as a typesetter would do: the spaces tighten first, then every
 letter by a few percent, and only then the new text a little more. A line stops at
-the edge of its own column, and a text aligned on its right edge (an amount, a
-column title) stays aligned there and grows to the left.
+the edge of its own column. An amount or a column title aligned on its right edge
+stays aligned there and grows to the left, a centred title stays centred, and
+underlines and clickable areas follow the words they belong to.
 
 ### Hebrew and mixed-direction lines
 

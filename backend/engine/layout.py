@@ -526,8 +526,13 @@ class LineEdit:
     blank: float = _BLANK_EM          # width of a space no font can draw, in ems
     push: float = 0.0                 # displacement of what follows
     carried: float = 0.0              # displacement due to the rest of the line
+    recentred: float = 0.0            # displacement of a centred line as a whole
+    # Where the edges of the words of the line went, to stretch what underlines
+    # them: (starts, ends), old abscissa -> new.
+    edges: Optional[Tuple[dict, dict]] = None
     auto: bool = True                 # the user did not impose a width
     left: bool = False                # grows to the left: hangs from its right edge
+    centred: bool = False             # grows on both sides
     # The rest of its block: what a longer text pushes away, and what stands
     # before, see _find_block. `attached` and `held` are the exponents of each.
     followers: range = range(0)
@@ -564,6 +569,9 @@ class LineEdit:
         if self.push and self.tail:
             lo = min(lo, self.tail[0] + min(0.0, self.push))
             hi = max(hi, self.tail[1] + max(0.0, self.push))
+        if self.recentred:
+            sides = [c.x0 for c in cells_of(self)] + [c.x1 for c in cells_of(self)]
+            lo, hi = min(lo, *sides) - abs(self.recentred), max(hi, *sides) + abs(self.recentred)
         return lo + min(0.0, self.carried), hi + max(0.0, self.carried)
 
 
@@ -718,29 +726,56 @@ def turn(e: LineEdit) -> None:
     e.attached, e.held = e.held, e.attached
 
 
-def flush_right(unit, axis, offset: float, lo: float, hi: float) -> bool:
+def alignment(unit, axis, offset: float, lo: float, hi: float,
+              centre: Optional[float] = None) -> str:
     """
-    Does a short text spanning [lo, hi] hang from its right edge, as amounts in
-    a table do? Others then end at the same place without starting together.
+    How a short text spanning [lo, hi] is aligned: "left", "right" as amounts in
+    a table, or "center". The other texts of the page tell: they end at the same
+    place without starting together, or share their middle. `centre` is the
+    middle of the page, for a text alone on its line.
     """
     if unit.extents is None:
         unit.extents = _extents(unit)
     rows = [r for r in unit.extents if abs(r[0][0] - axis[0]) + abs(r[0][1] - axis[1]) < 1e-3]
-    if not rows or hi - lo > 0.4 * (max(r[3] for r in rows) - min(r[2] for r in rows)):
-        return False
-    others = [r for r in rows if abs(r[1] - offset) > 1.0]
-    right = sum(1 for r in others if abs(r[3] - hi) < 0.6 and abs(r[2] - lo) > 1.0)
-    left = sum(1 for r in others if abs(r[2] - lo) < 0.6 and abs(r[3] - hi) > 1.0)
-    return right >= 2 and right > left
+    if not rows or hi - lo > 0.6 * (max(r[3] for r in rows) - min(r[2] for r in rows)):
+        return "left"
+    left = right = middle = same = 0
+    for _axis, perp, x0, x1, _em in rows:
+        if abs(perp - offset) <= 1.0:
+            continue
+        starts, ends = abs(x0 - lo) < 0.6, abs(x1 - hi) < 0.6
+        if starts and ends:
+            same += 1
+        elif starts:
+            left += 1
+        elif ends:
+            right += 1
+        elif abs(x0 + x1 - lo - hi) < 1.2:
+            middle += 1
+    if right > max(left, middle) and right + same >= 2:
+        return "right"
+    if centre is not None and abs((lo + hi) / 2.0 - centre) < 1.5 and left < 2 and right < 2:
+        return "center"
+    return "center" if middle >= 2 and middle > max(left, right) else "left"
 
 
-def hangs_right(unit, first: int, last: int) -> bool:
-    """The same, for the line of unit.text[first:last]."""
+def line_extent(unit, first: int, last: int) -> Optional[_Atom]:
+    """The line of unit.text[first:last] as one block, spaces aside."""
     _a, stop, _b, _c = View(unit.text).segments(first, last)[-1]
     start = unit.text.rfind("\n", 0, first) + 1
     atoms = [a for a in _atoms(unit, start, stop) if a.axis]
-    return bool(atoms) and flush_right(unit, atoms[0].axis, atoms[0].perp,
-                                       min(a.ink0 for a in atoms), max(a.ink1 for a in atoms))
+    if not atoms:
+        return None
+    one = atoms[0]
+    return _Atom(one.op, start, stop, min(a.x0 for a in atoms), max(a.x1 for a in atoms),
+                 min(a.ink0 for a in atoms), max(a.ink1 for a in atoms),
+                 one.perp, one.em, one.axis)
+
+
+def underlines(unit, offset: float, em: float, lo: float, hi: float) -> List[object]:
+    """Strokes under, or through, a horizontal text spanning [lo, hi]."""
+    return [r for r in unit.rules if r.x0 < hi and r.x1 > lo
+            and (-0.4 * em < r.y - offset < 0.0 or 0.15 * em < r.y - offset < 0.45 * em)]
 
 
 def _extents(unit) -> List[tuple]:
@@ -782,11 +817,15 @@ def column_of(unit, axis, lo: float, hi: float) -> Optional[Tuple[float, float]]
     return min(inside)[1:] if inside else None
 
 
+def cells_of(e: LineEdit) -> List[Cell]:
+    """The cells of the block of a replacement."""
+    return e.line.cells[min(e.before.start, e.followers.start, e.lo):
+                        max(e.before.stop, e.followers.stop, e.hi)]
+
+
 def ink_extent(e: LineEdit) -> Tuple[float, float]:
     """Where the block of a replacement starts and ends, spaces aside."""
-    cells = [c for i, c in enumerate(e.line.cells)
-             if (i in e.before or i in e.followers or e.lo <= i < e.hi)
-             and not c.char.isspace()]
+    cells = [c for c in cells_of(e) if not c.char.isspace()]
     around = e.attached + e.held
     return (min([c.x0 for c in cells] + [a.x0 for a in around], default=e.x0),
             max([c.x1 for c in cells] + [a.x1 for a in around], default=e.x1))
@@ -841,6 +880,14 @@ def clearance(unit, axis, offset: float, em: float, edge: float,
         if gap >= -0.05 * em and (best is None or gap < best):
             best = gap
     return None if best is None else max(0.0, best)
+
+
+def text_limits(unit, axis) -> Tuple[float, float]:
+    """Where the text written in a direction starts and ends on the page."""
+    if unit.extents is None:
+        unit.extents = _extents(unit)
+    rows = [r for r in unit.extents if abs(r[0][0] - axis[0]) + abs(r[0][1] - axis[1]) < 1e-3]
+    return min((r[2] for r in rows), default=0.0), max((r[3] for r in rows), default=0.0)
 
 
 def gap_after(unit, first: int, last: int) -> Optional[float]:
@@ -1022,6 +1069,12 @@ def share_room(unit, edits: Sequence[LineEdit]) -> None:
     Settles together the replacements of one line, block by block: whether they
     all fit in the room there is, and how to make them fit otherwise.
     """
+    for group in _groups(edits):
+        _share_block(unit, group)
+
+
+def _groups(edits: Sequence[LineEdit]) -> List[List[LineEdit]]:
+    """The replacements of a line, block by block."""
     groups: List[List[LineEdit]] = []
     for e in sorted(edits, key=lambda e: e.lo):
         if groups and any(e.lo in side for side in (groups[-1][0].followers,
@@ -1029,8 +1082,7 @@ def share_room(unit, edits: Sequence[LineEdit]) -> None:
             groups[-1].append(e)
         else:
             groups.append([e])
-    for group in groups:
-        _share_block(unit, group)
+    return groups
 
 
 def _empty(cell: Cell, around: Sequence[_Atom]) -> bool:
@@ -1095,7 +1147,8 @@ def _share_block(unit, group: List[LineEdit]) -> None:
             break
         scale = max(_LINE_SCALE_MAX, scale - 0.005)
     squeeze = Squeeze(blanks, scale, condensed, block,
-                      (lo - room, hi) if one.left else (lo, hi + room))
+                      (lo - room / 2.0, hi + room / 2.0) if one.centred
+                      else (lo - room, hi) if one.left else (lo, hi + room))
     for e in group:
         e.squeeze = squeeze
 
@@ -1264,6 +1317,19 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
         e.carried = sum(o.push for o in edits if o is not e)
         for i in e.followers if e.push else ():
             shift[i] += e.push
+    for group in _groups(edits):
+        if group[0].centred and not group[0].squeeze:
+            # What the line gained is shared between its two sides
+            half = -sum(e.push for e in group) / 2.0
+            for e in group:
+                e.recentred = half
+            one = group[0]
+            for i in range(min(one.before.start, one.followers.start, one.lo),
+                           max(one.before.stop, one.followers.stop, one.hi)):
+                shift[i] += half
+            for a in _around_block(group):
+                if a.op not in busy:
+                    blocks[a.op] = blocks.get(a.op, 0.0) + half
     for e in edits:
         if e.aligned:
             for cell, ch in zip(cells[e.lo:e.hi], e.text):
@@ -1284,7 +1350,7 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
     # Exponents and unreadable symbols move as a block, with the text around.
     for e in edits:
         for a in e.attached if e.push else ():
-            if a.op in busy or (a.op in start and a.op not in blocks):
+            if a.op in busy or a.op in start:
                 continue
             blocks[a.op] = blocks.get(a.op, 0.0) + e.push
     for idx in blocks:
@@ -1362,6 +1428,62 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
             # would keep answering with the old text to a copy or a search.
             builder_for(op.actual).drop_actual_text()
 
+    _stretch_rules(unit, edits, shift, scale, builder_for)
+
+
+def _stretch_rules(unit, edits: Sequence[LineEdit], shift: Sequence[float],
+                   scale: Dict[int, float], builder_for) -> None:
+    """Underlines and strikes follow the words whose edges they match."""
+    line = edits[0].line
+    starts: Dict[float, float] = {}
+    ends: Dict[float, float] = {}
+    new = {i: e for e in edits if not e.aligned for i in range(e.lo, e.hi)}
+    for i, c in enumerate(line.cells):
+        if i not in new:
+            x = c.x0 + shift[i]
+            starts[c.x0] = x
+            ends[c.x1] = x + (c.x1 - c.x0) * scale.get(c.op, 1.0)
+    for e in new.values():
+        starts[e.x0] = e.x + shift[e.lo]
+        ends[e.x1] = e.x + shift[e.lo] + e.width
+    for e in edits:
+        e.edges = (starts, ends)
+    if abs(line.axis[1]) > 1e-6 or line.axis[0] <= 0:
+        return
+    lo, hi = min(starts), max(ends)
+    for rule in underlines(unit, line.offset, edits[0].em, lo, hi):
+        found = moved_edges(edits[0], rule.x0, rule.x1, 1.5)
+        if found is None or abs(found[0] - rule.x0) + abs(found[1] - rule.x1) < 0.01:
+            continue
+        a, _b, _c, _d, e, _f = rule.ctm
+        x0, x1 = (found[0] - e) / a, (found[1] - e) / a
+        for n, idx in enumerate(rule.instrs):
+            old = [float(v) for v in unit.instructions[idx].operands]
+            if len(rule.instrs) == 1:
+                backwards = old[2] < 0
+                if (x1 < x0) != backwards:
+                    x0, x1 = x1, x0
+                operands = [round(x0, 5), old[1], round(x1 - x0, 5), old[3]]
+            else:
+                first = float(unit.instructions[rule.instrs[0]].operands[0])
+                last = float(unit.instructions[rule.instrs[1]].operands[0])
+                pair = (x0, x1) if (first < last) == (x0 < x1) else (x1, x0)
+                operands = [round(pair[n], 5), old[1]]
+            builder_for(idx).set_operands(operands)
+
+
+def moved_edges(e: LineEdit, x0: float, x1: float, tol: float
+                ) -> Optional[Tuple[float, float]]:
+    """New ends of something that ran from the start of a word to the end of one."""
+    if not e.edges:
+        return None
+    starts, ends = e.edges
+    a = min(starts, key=lambda x: abs(x - x0))
+    b = min(ends, key=lambda x: abs(x - x1))
+    if abs(a - x0) > tol or abs(b - x1) > tol or b <= a:
+        return None
+    return starts[a] + x0 - a, ends[b] + x1 - b
+
 
 def _tighten(cells: List[Cell], group: Sequence[LineEdit], shift: List[float],
              scale: Dict[int, float], blocks: Dict[int, float], busy: frozenset) -> None:
@@ -1387,7 +1509,10 @@ def _tighten(cells: List[Cell], group: Sequence[LineEdit], shift: List[float],
             done.add(id(e))
             near, far = away(e.x0, e.x1)
             width = e.width
-        pos = near if pos is None else pos + (near - edge) * q.scale
+        if pos is None:
+            pos = away(*q.extent)[0] if group[0].centred else near
+        else:
+            pos += (near - edge) * q.scale
         if e is not None:
             e.x = -pos - width if left else pos
         else:
