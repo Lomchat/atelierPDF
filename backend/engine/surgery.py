@@ -83,6 +83,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pikepdf
 
+from . import layout
 from .fonts import ABSENT, CERTAIN, DECLARE, INCERTAIN, PROGRAMME, FontInfo
 from .textmap import ContentUnit, ShowOp
 
@@ -138,6 +139,11 @@ class Replacement:
     # document layer, which alone knows the layout.
     gap_after: Optional[float] = None
     room: Optional[float] = None
+    # Lines laid out again (see layout.py): what to redraw on each, or why it
+    # cannot be done. `start` and `end` then mean nothing.
+    edits: Optional[List[layout.LineEdit]] = None
+    refusal: Optional[str] = None
+    old_text: str = ""
 
 
 @dataclass
@@ -164,6 +170,8 @@ class ReplacementResult:
     overlap_risk: bool = False       # wider with no fit -> overlap
     invisible_text: bool = False     # OCR layer: the rendering will not change
     shared_xobject: int = 1
+    # Lines laid out again only: (font, character to add to it)
+    repairs: List[tuple] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -248,6 +256,7 @@ class _InstrBuilder:
         self.lead: List[float] = []     # aw/ac operands of the " operator
         self.items: List[_Item] = []
         self.dirty = False
+        self.instead: Optional[tuple] = None
 
         ops = ins.operands
         if self.operator == "TJ" and ops:
@@ -330,11 +339,29 @@ class _InstrBuilder:
         return self._insert_at(elem, code_offset, code_len,
                                _Item("op", operands=operands, operator=operator))
 
+    def replace_elem(self, elem: int, items: List[_Item]) -> bool:
+        """Puts a sequence of elements in place of a string."""
+        i = self._str_index(elem)
+        if i < 0:
+            return False
+        self.items[i:i + 1] = items
+        self.dirty = True
+        return True
+
+    def drop_actual_text(self) -> None:
+        """For a BDC: forget the text it states, keep the rest."""
+        tag, props = self.orig.operands
+        rest = {k: v for k, v in props.items() if k != "/ActualText"}
+        self.instead = ([tag, pikepdf.Dictionary(rest)], pikepdf.Operator("BDC"))
+        self.dirty = True
+
     # -- emission --------------------------------------------------------
 
     def emit(self) -> List[Tuple[list, pikepdf.Operator]]:
         if not self.dirty:
             return [(list(self.orig.operands), self.orig.operator)]
+        if self.instead:
+            return [self.instead]
 
         has_num = any(it.kind == "num" for it in self.items)
         has_op = any(it.kind == "op" for it in self.items)
@@ -618,6 +645,10 @@ def plan_replacement(unit: ContentUnit, rep: Replacement) -> ReplacementResult:
         strategy=REFUS, ok=False,
         shared_xobject=unit.instance_count,
     )
+    if rep.edits is not None:
+        res.old_text = rep.old_text
+        layout.plan(unit, rep, res, _decide_fit)
+        return res
 
     groups, err = _resolve_span(unit, rep.start, rep.end)
     if groups is None:
@@ -721,11 +752,16 @@ def apply_replacements(pdf: pikepdf.Pdf, unit: ContentUnit,
     """
     results: List[ReplacementResult] = []
     jobs: List[Tuple[Replacement, ReplacementResult, List[_GroupPlan]]] = []
+    lines: Dict[int, List[Tuple[layout.LineEdit, ReplacementResult]]] = {}
 
     for rep in reps:
         res = plan_replacement(unit, rep)
         results.append(res)
         if not res.ok:
+            continue
+        if rep.edits is not None:
+            for e in rep.edits:
+                lines.setdefault(e.line.start, []).append((e, res))
             continue
         groups, _err = _resolve_span(unit, rep.start, rep.end)
         if groups is None:
@@ -735,7 +771,7 @@ def apply_replacements(pdf: pikepdf.Pdf, unit: ContentUnit,
         if gplan:
             jobs.append((rep, res, gplan))
 
-    if not jobs:
+    if not jobs and not lines:
         return results, False
 
     # From the last span to the first: every insertion then happens downstream
@@ -763,6 +799,20 @@ def apply_replacements(pdf: pikepdf.Pdf, unit: ContentUnit,
             res.ok = False
             res.strategy = REFUS
             res.reason = "write failure: %s: %s" % (type(e).__name__, e)
+
+    busy = {s.op_index for _rep, _res, gplan in jobs for g in gplan for s in g.spans}
+    owners = {start: {c.op for c in edits[0][0].line.cells} for start, edits in lines.items()}
+    for start, edits in lines.items():
+        try:
+            layout.write_line(
+                unit, [e for e, _res in edits], builder_for, _Item,
+                busy.union(*(ops for s, ops in owners.items() if s != start)))
+            changed = True
+        except Exception as e:
+            for _e, res in edits:
+                res.ok = False
+                res.strategy = REFUS
+                res.reason = "write failure: %s: %s" % (type(e).__name__, e)
 
     if not changed:
         return results, False

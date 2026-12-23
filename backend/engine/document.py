@@ -28,11 +28,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import fitz
 import pikepdf
 
+from . import layout
+from .bidi import has_rtl
 from .dates import DateMatch, apply_rule, find_dates, resolve_ambiguity
 from .fontrepair import FontLibrary, repair_font
 from .fonts import ABSENT, FontInfo
 from .search import Finder, TextMatch, merge, run_finder
-from .surgery import (ALIGNE, AUTO, EXACT, FIT, MOTS, PUSH, REFUS, REGROUPE,
+from .surgery import (_GAP_EM_THRESHOLD, ALIGNE, AUTO, EXACT, FIT, MOTS, PUSH, REFUS, REGROUPE,
                       Replacement, ReplacementResult, apply_replacements,
                       plan_replacement)
 from .textmap import ContentUnit, build_units
@@ -304,6 +306,56 @@ def page_geometry(page) -> PageGeometry:
 # --------------------------------------------------------------------------
 
 
+def space_on_line(edit: layout.LineEdit, page, geom: PageGeometry
+                  ) -> Tuple[Optional[float], float]:
+    """
+    (blank next to the text, room for the line to grow) for a line laid out
+    again, on the side it grows towards: the left on a Hebrew line.
+    """
+    line, tail = edit.line, edit.tail
+    box = baseline_box(line, edit.x0, edit.x1, edit.em, page)
+    if box is None:
+        return None, 0.0
+    edge = baseline_box(line, *tail, edit.em, page) if tail else box
+    # On a slanted line the page measurements below mean nothing: no room, the
+    # text is condensed in place.
+    m, (ux, uy) = _page_transform(page), line.axis
+    if ux * m.a + uy * m.c <= 0 or abs(ux * m.b + uy * m.d) > 1e-3:
+        return 0.0, 0.0
+
+    cy = (box[1] + box[3]) / 2.0
+    others = [w for w in geom.words if w[1] < cy < w[3]]
+    if line.rtl:
+        far = edge[0]
+        stops = [far - w[2] for w in others if w[2] <= far + 0.5]
+        left = min((w[0] for w in geom.words), default=0.0)
+        margin = far - min(left, max(0.0, geom.page_width - geom.right_limit))
+    else:
+        far = edge[2]
+        stops = [w[0] - far for w in others if w[0] >= far - 0.5]
+        margin = geom.right_limit - far
+    # We stay clear of a neighbour, by a little more than a space.
+    blank = min(stops) if stops else None
+    room = margin if blank is None else blank - 0.35 * edit.em
+    if tail:
+        near = edit.x0 - tail[1] if line.rtl else tail[0] - edit.x1
+        return max(0.0, near), max(0.0, room)
+    return (None if blank is None else max(0.0, blank)), max(0.0, room)
+
+
+def baseline_box(line: layout.Line, x0: float, x1: float, em: float, page
+                 ) -> Optional[List[float]]:
+    """Rectangle around a piece of a line, in the frame of the render."""
+    m = _page_transform(page)
+    if m is None:
+        return None
+    (ux, uy), d = line.axis, line.offset
+    pts = [fitz.Point(x * ux - y * uy, x * uy + y * ux) * m
+           for x in (x0, x1) for y in (d - 0.35 * em, d + 1.1 * em)]
+    return [min(p.x for p in pts), min(p.y for p in pts),
+            max(p.x for p in pts), max(p.y for p in pts)]
+
+
 def gap_to_next_glyph(unit: ContentUnit, end: int, page,
                       bbox: Sequence[float]) -> Optional[float]:
     """
@@ -323,7 +375,7 @@ def gap_to_next_glyph(unit: ContentUnit, end: int, page,
     i = end
     while i < n and unit.text[i] != "\n":
         if unit.char_refs[i] is not None:
-            nb = occurrence_bbox(unit, i, i + 1, page)
+            nb = occurrence_bbox(unit, (i,), page)
             if not nb:
                 return None
             # The next character must be on the same line and to the right,
@@ -403,6 +455,16 @@ class _Hit:
     target: str
     date: Optional[DateMatch] = None
 
+    # `start` and `end` are positions in the text as it is read. These two give
+    # the way back to the stream; `plain` is None when the order differs.
+    @property
+    def indices(self) -> List[int]:
+        return self.unit.view.indices(self.start, self.end)
+
+    @property
+    def plain(self) -> Optional[Tuple[int, int]]:
+        return self.unit.view.plain_range(self.start, self.end)
+
 
 def _enumerate(units: List[ContentUnit], finders: Sequence[Finder],
                date_rule: Optional[dict], locale_hint: str
@@ -426,7 +488,7 @@ def _enumerate(units: List[ContentUnit], finders: Sequence[Finder],
         for u in units:
             if u.parse_error:
                 continue
-            ms = find_dates(u.text, include_years=include_years)
+            ms = find_dates(u.view.text, include_years=include_years)
             date_hits[u.unit_id] = ms
             all_dates.extend(ms)
     convention = resolve_ambiguity(all_dates, locale_hint) if all_dates else "unknown"
@@ -446,7 +508,7 @@ def _enumerate(units: List[ContentUnit], finders: Sequence[Finder],
         for f in active:
             if f.kind == "dates":
                 continue
-            raw_matches.extend(run_finder(f, u.text))
+            raw_matches.extend(run_finder(f, u.view.text))
 
         if wants_dates and date_finder is not None:
             for m in date_hits.get(u.unit_id, []):
@@ -475,9 +537,9 @@ def _enumerate(units: List[ContentUnit], finders: Sequence[Finder],
     return hits, convention, counts, truncated
 
 
-def _match_fonts(u: ContentUnit, start: int, end: int):
+def _match_fonts(u: ContentUnit, indices: Sequence[int]):
     try:
-        refs = [r for r in u.char_refs[start:end] if r is not None]
+        refs = [u.char_refs[i] for i in indices if u.char_refs[i] is not None]
         ops = [u.ops[r.op_index] for r in refs]
         if not ops:
             return [], False, None
@@ -506,7 +568,7 @@ def _page_transform(page):
             return None
 
 
-def occurrence_bbox(unit: ContentUnit, start: int, end: int, page,
+def occurrence_bbox(unit: ContentUnit, indices: Sequence[int], page,
                     extra: float = 0.0) -> Optional[List[float]]:
     """
     Exact rectangle of a segment, computed from the matrices of the stream.
@@ -518,7 +580,7 @@ def occurrence_bbox(unit: ContentUnit, start: int, end: int, page,
     possible ambiguity.
     """
     try:
-        refs = [r for r in unit.char_refs[start:end] if r is not None]
+        refs = [unit.char_refs[i] for i in indices if unit.char_refs[i] is not None]
         if not refs:
             return None
         boxes = []
@@ -561,7 +623,7 @@ def _assign_boxes(fdoc: fitz.Document, hits: Sequence[_Hit]) -> Dict[str, List[f
         page = pages[pno]
         if page is None:
             continue
-        b = occurrence_bbox(h.unit, h.start, h.end, page)
+        b = occurrence_bbox(h.unit, h.indices, page)
         if b:
             out[h.ident] = b
     return out
@@ -623,19 +685,25 @@ def analyze(pdf_bytes: bytes, finders: Sequence[Finder],
 
     occurrences: List[Occurrence] = []
     for h in hits:
-        fonts, invisible, _fi = _match_fonts(h.unit, h.start, h.end)
+        fonts, invisible, _fi = _match_fonts(h.unit, h.indices)
         bbox = boxes.get(h.ident)
         gap = room = None
         if bbox:
             _g, room = geoms[h.unit.page_number].measure(bbox)
-            gap = gap_to_next_glyph(h.unit, h.end, fdoc[h.unit.page_number], bbox)
+            if h.plain:
+                gap = gap_to_next_glyph(h.unit, h.plain[1], fdoc[h.unit.page_number], bbox)
+            else:
+                edits, _why = layout.make_edits(h.unit, h.start, h.end, h.raw)
+                if edits:
+                    gap, room = space_on_line(edits[0], fdoc[h.unit.page_number],
+                                              geoms[h.unit.page_number])
 
         occ = Occurrence(
             id=h.ident, page=h.unit.page_number, unit=h.unit.unit_id,
             start=h.start, end=h.end, raw=h.raw, target=h.target,
             kind=h.kind, finder=h.finder,
-            context_before=_clean(h.unit.text[max(0, h.start - CONTEXT_RADIUS):h.start]),
-            context_after=_clean(h.unit.text[h.end:h.end + CONTEXT_RADIUS]),
+            context_before=_clean(h.unit.view.text[max(0, h.start - CONTEXT_RADIUS):h.start]),
+            context_after=_clean(h.unit.view.text[h.end:h.end + CONTEXT_RADIUS]),
             font=fonts[0] if fonts else "?", fonts=fonts,
             invisible=invisible, bbox=bbox,
             key_sig=hit_key(h.unit.page_number, h.unit.unit_id, h.start, h.raw),
@@ -770,21 +838,32 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
     by_unit: Dict[str, List[Replacement]] = {}
     chosen_anchors: Dict[str, str] = {}
     hit_by_id: Dict[str, _Hit] = {h.ident: h for h in hits}
+    # Pieces already claimed on the lines laid out again, per unit then per line.
+    taken: Dict[str, Dict[int, List[layout.LineEdit]]] = {}
 
+    wanted: List[Tuple[_Hit, str]] = []
     for h in hits:
         if hit_key(h.unit.page_number, h.unit.unit_id, h.start, h.raw) in excluded:
             continue
         if sel is not None and h.ident not in sel:
             continue
         target = overrides.get(h.ident, h.target)
-        if not target or target == h.raw:
-            continue
+        if target and target != h.raw:
+            wanted.append((h, target))
+    whole_lines = _whole_lines(wanted, fdoc, geoms)
+
+    for h, target in wanted:
         gap = room = None
         bbox = boxes.get(h.ident)
+        if h.ident in whole_lines:
+            by_unit.setdefault(h.unit.unit_id, []).append(_laid_out(
+                h, target, whole_lines[h.ident], fdoc, geoms, taken.setdefault(h.unit.unit_id, {}),
+                fits.get(h.ident, AUTO), anchors.get(h.ident)))
+            continue
         if bbox and h.unit.page_number in geoms:
             _g, room = geoms[h.unit.page_number].measure(bbox)
             try:
-                gap = gap_to_next_glyph(h.unit, h.end, fdoc[h.unit.page_number], bbox)
+                gap = gap_to_next_glyph(h.unit, h.plain[1], fdoc[h.unit.page_number], bbox)
                 # A different content run/column can be the next obstacle.
                 if _g is not None:
                     gap = _g if gap is None else min(gap, _g)
@@ -802,11 +881,15 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
                 auto_anchor, auto_fit = "right", EXACT
         chosen_anchors[h.ident] = anchors.get(h.ident, auto_anchor)
         by_unit.setdefault(h.unit.unit_id, []).append(Replacement(
-            unit_id=h.unit.unit_id, start=h.start, end=h.end, new_text=target,
+            unit_id=h.unit.unit_id, start=h.plain[0], end=h.plain[1], new_text=target,
             anchor=anchors.get(h.ident, auto_anchor), fit=fits.get(h.ident, auto_fit),
             ident=h.ident, gap_after=gap, room=room))
 
     unit_by_id = {u.unit_id: u for u in units}
+    for uid, per_line in taken.items():
+        for edits in per_line.values():
+            layout.share_room(unit_by_id[uid], edits)
+
     page_of_unit = {u.unit_id: u.page_number for u in units}
 
     repairs: List[dict] = []
@@ -823,8 +906,10 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
                 r = plan_replacement(u, rep)
                 d = _result_dict(r, page_of_unit.get(uid, 0))
                 if not r.ok and r.missing_glyphs:
-                    d["repairable"] = _can_repair(u, rep, font_library,
-                                                  extra_font_paths, cache)
+                    names = [_can_repair(fi, font_library, extra_font_paths, cache)
+                             for fi, _chars in _to_repair(u, rep, r)]
+                    d["repairable"] = ", ".join(dict.fromkeys(names)) \
+                        if names and all(names) else None
                 results.append(d)
         return _summarize(results, [], None, None)
 
@@ -841,6 +926,9 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
 
     # --- verification masks -----------------------------------------------
     page_boxes: Dict[int, List[List[float]]] = {}
+    edits_of = {rep.ident: rep.edits for reps in by_unit.values() for rep in reps
+                if rep.edits is not None}
+    zones: Dict[str, List[List[float]]] = {}
     try:
         before = fitz.open(stream=pdf_bytes, filetype="pdf")
         after = fitz.open(stream=out_bytes, filetype="pdf")
@@ -851,12 +939,21 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
             box = page_boxes.setdefault(pno, [])
             h = hit_by_id.get(r.ident)
 
+            if r.ident in edits_of:
+                # Lines laid out again know exactly which part of them changes.
+                zones[r.ident] = [
+                    b for e in edits_of[r.ident]
+                    for b in [baseline_box(e.line, e.extent[0] - 1.0, e.extent[1] + 1.0,
+                                           e.em, before[pno])] if b]
+                box.extend(zones[r.ident])
+                continue
+
             # The expected region is computed, not searched for: we project the
             # original box lengthened by the advance width delta. Searching for
             # the new string in the produced document would be both slow and
             # wrong (MuPDF's search ignores case).
             if h is not None:
-                grown = occurrence_bbox(h.unit, h.start, h.end, before[pno],
+                grown = occurrence_bbox(h.unit, h.indices, before[pno],
                                         extra=max(0.0, r.width_delta) + 1.0)
                 if grown:
                     if chosen_anchors.get(r.ident) == "right":
@@ -906,7 +1003,7 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
     results = [_result_dict(r, page_of_unit.get(r.unit_id, 0)) for r in all_results]
 
     if tofu:
-        _attribute_notdef(tofu, results, boxes)
+        _attribute_notdef(tofu, results, boxes, zones)
         if verification is not None:
             # A blank box is an outright failure, whatever the pixel count may
             # say: the produced document is visibly broken.
@@ -922,7 +1019,8 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
 
 
 def _attribute_notdef(tofu: List[dict], results: List[dict],
-                      boxes: Dict[str, List[float]]) -> None:
+                      boxes: Dict[str, List[float]],
+                      zones: Dict[str, List[List[float]]]) -> None:
     """Attaches each blank box to the replacement that produced it."""
     by_id = {r["id"]: r for r in results}
     for e in tofu:
@@ -936,9 +1034,10 @@ def _attribute_notdef(tofu: List[dict], results: List[dict],
                 continue
             # Does the blank box fall inside the region of the replacement,
             # widened by any lengthening?
-            x1 = ob[2] + max(0.0, r.get("width_delta") or 0.0) + 2.0
-            if ob[0] - 2 <= bb[0] and bb[2] <= x1 and \
-                    ob[1] - 2 <= (bb[1] + bb[3]) / 2 <= ob[3] + 2:
+            x1 = ob[2] + max(0.0, r.get("width_delta") or 0.0)
+            if any(z[0] - 2 <= bb[0] and bb[2] <= z[2] + 2 and
+                   z[1] - 2 <= (bb[1] + bb[3]) / 2 <= z[3] + 2
+                   for z in zones.get(ident) or [[ob[0], ob[1], x1, ob[3]]]):
                 best = r
                 break
         if best is not None:
@@ -970,10 +1069,104 @@ def _summarize(results, repairs, verification, pdf_bytes, touched=None) -> Outco
     )
 
 
-def _can_repair(u, rep, library, extra_font_paths, cache) -> Optional[str]:
+def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], fdoc, geoms
+                 ) -> Dict[str, Tuple[List[layout.LineEdit], Optional[str]]]:
+    """
+    Which replacements need their line laid out again, and what they become.
+
+    Decided for all the replacements of a line together: if one needs it, the
+    others follow, since the two ways of writing cannot share a line.
+    """
+    groups: Dict[tuple, List[int]] = {}       # line -> its replacements
+    for n, (h, _target) in enumerate(wanted):
+        for first, _last, _a, _b in h.unit.view.segments(h.start, h.end):
+            groups.setdefault((h.unit.unit_id, first), []).append(n)
+
+    links: Dict[int, List[List[int]]] = {}
+    for members in groups.values():
+        for n in members:
+            links.setdefault(n, []).append(members)
+
+    out: Dict[str, Tuple[List[layout.LineEdit], Optional[str]]] = {}
+    seen = set()
+    for n in links:
+        if n in seen:
+            continue
+        seen.add(n)
+        group, stack = [], [n]
+        while stack:
+            i = stack.pop()
+            group.append(wanted[i])
+            for members in links[i]:
+                fresh = [k for k in members if k not in seen]
+                seen.update(fresh)
+                stack.extend(fresh)
+
+        forced = any(h.plain is None or has_rtl(target) for h, target in group)
+        if not forced and not any(_cut_off(h, fdoc, geoms) for h, _t in group):
+            continue
+        made = {h.ident: layout.make_edits(h.unit, h.start, h.end, target)
+                for h, target in group}
+        # Latin text that cannot be laid out is still better edited in place.
+        if forced or not any(why == layout.SCATTERED for _e, why in made.values()):
+            out.update(made)
+    return out
+
+
+def _cut_off(h: _Hit, fdoc, geoms) -> bool:
+    """Would a longer text run into something the cursor does not carry along?"""
+    _start, stop, first, last = h.unit.view.segments(h.start, h.end)[-1]
+    offset = h.plain[1] - h.end          # from the view to unit.text
+    first, last, stop = first + offset, last + offset, stop + offset
+    follows = layout.in_pieces(h.unit, first, last, stop)
+    if follows or layout.has_attached(h.unit, last, stop):
+        return True
+    pno = h.unit.page_number
+    bbox = occurrence_bbox(h.unit, range(first, stop), fdoc[pno]) if pno in geoms else None
+    if not bbox:
+        return False
+    # The line ends here for the text, but another block may start further on:
+    # the next column, or a piece too far to be joined. Pushing would reach it.
+    # With nothing to push and a wide blank, the text already stays inside it.
+    gap, _room = geoms[pno].measure(bbox)
+    if gap is None or follows is not None:
+        return gap is not None
+    op = next(h.unit.ops[r.op_index] for r in h.unit.char_refs[first:last] if r)
+    return gap < _GAP_EM_THRESHOLD * op.fsize * layout.unit_length(op)
+
+
+def _laid_out(h: _Hit, target: str, made, fdoc, geoms, taken, fit: str,
+              anchor: Optional[str]) -> Replacement:
+    """A replacement on a line that is laid out again."""
+    edits, refusal = made
+    if not refusal and layout.clash(edits, taken):
+        refusal = ("in the drawing order of this line, another replacement covers "
+                   "the same place")
+    pno = h.unit.page_number
+    for e in edits:
+        if pno in geoms:
+            e.gap, e.room = space_on_line(e, fdoc[pno], geoms[pno])
+    hangs_right = bool(edits) and edits[0].line.rtl
+    return Replacement(
+        unit_id=h.unit.unit_id, start=0, end=0, new_text=target, old_text=h.raw,
+        anchor=anchor or ("right" if hangs_right else "left"), fit=fit,
+        ident=h.ident, edits=edits, refusal=refusal)
+
+
+def _to_repair(u, rep, r: ReplacementResult) -> List[Tuple[FontInfo, set]]:
+    """Which font each missing character should be added to."""
+    if rep.edits is None:
+        _f, _inv, fi = _match_fonts(u, range(rep.start, rep.end))
+        return [(fi, set(r.missing_glyphs))] if fi is not None else []
+    out: Dict[str, Tuple[FontInfo, set]] = {}
+    for fi, ch in r.repairs:
+        out.setdefault(fi.objgen, (fi, set()))[1].add(ch)
+    return list(out.values())
+
+
+def _can_repair(fi, library, extra_font_paths, cache) -> Optional[str]:
     """Name of the source font that would make the repair possible, or None."""
-    _f, _inv, fi = _match_fonts(u, rep.start, rep.end)
-    if fi is None or not fi.embedded or fi.font_file_key != "FontFile2":
+    if not fi.embedded or fi.font_file_key != "FontFile2":
         return None
     if fi.objgen in cache:
         return cache[fi.objgen]
@@ -1004,10 +1197,8 @@ def _repair_pass(pdf, unit_by_id, by_unit, font_cache, font_library,
             r = plan_replacement(u, rep)
             if r.ok or not r.missing_glyphs:
                 continue
-            _f, _inv, fi = _match_fonts(u, rep.start, rep.end)
-            if fi is None:
-                continue
-            needed.setdefault(fi.objgen, set()).update(r.missing_glyphs)
+            for fi, chars in _to_repair(u, rep, r):
+                needed.setdefault(fi.objgen, set()).update(chars)
 
     if not needed:
         return []

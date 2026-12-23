@@ -77,6 +77,24 @@ line, and the distance to the right edge of the text area. Negligible delta →
 table cell or a column → preserve the zone. Running text → `push`, which is what
 a word processor would do.
 
+A PDF line is often made of pieces that each have their own position: one per
+font, per word, sometimes per letter. Nothing links them, so the engine moves
+every piece that follows, exponents and symbols included. When the next column
+is too close, the text is condensed instead of being drawn over it.
+
+### Hebrew and mixed-direction lines
+
+A PDF stores what is drawn, from left to right, so a Hebrew word sits in the file
+with its last letter first. The engine rebuilds each line from the position of
+its glyphs and puts it back in reading order (Unicode bidirectional algorithm):
+you search and replace the text as you read it, `סה"כ` finds `סה״כ`, and
+`23 בדצמבר 2026` is a date like any other.
+
+Writing follows the same logic. The line hangs from its right edge, so a longer
+word pushes what follows to the **left**. Characters the Hebrew font lacks,
+digits first of all, are borrowed from the font that already draws them on that
+line.
+
 ### Font repair
 
 An embedded subset only contains the glyphs the document happened to use. Ask for
@@ -87,6 +105,11 @@ scales them to the subset's units per em, and **grafts them into the embedded
 font** — updating the glyph program, the width array, the CID-to-GID map and the
 `ToUnicode` table. If the font is not on the server you can upload it. The result
 is still the same font, just less amputated.
+
+Source fonts are looked up among the system fonts, then in `data/fonts/`: drop a
+`.ttf` there to make it available to every document (Noto Sans Hebrew is a good
+candidate, few servers have it). When only a neighbour is found, it is at least
+one of the same weight.
 
 ### Proof, not promise
 
@@ -329,6 +352,10 @@ Stated plainly, because the tool refuses rather than guesses:
   refused, and uploading the source font does not help. Two ways out, not yet
   built: injecting CFF charstrings, or swapping the embedded program for the full
   source font (the PDF `/Widths` govern advance, so layout would be preserved).
+- **Dense formulas** — on a line that is pushed, a stacked index or a floating
+  accent may stay behind.
+- **Arabic script** — text can be searched, and numbers replaced, but writing
+  Arabic letters is refused: their shape depends on their neighbours.
 - **Digital signatures** — any modification invalidates them, by design.
 - **Encryption** — the document is rewritten in the clear; print and copy
   restrictions are lost.

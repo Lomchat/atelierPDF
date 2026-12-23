@@ -326,14 +326,36 @@ def _parse_w_array(w_arr) -> Dict[int, float]:
     return widths
 
 
+def _empty_cff_glyphs(top_dict, names) -> Set[str]:
+    """Glyphs of a CFF program that draw nothing at all."""
+    from fontTools.pens.boundsPen import ControlBoundsPen
+
+    out: Set[str] = set()
+    strings = top_dict.CharStrings
+    for name in names:
+        try:
+            # A width and "endchar" take at most six bytes: anything longer draws.
+            glyph = strings[name]
+            if glyph.bytecode is not None and len(glyph.bytecode) > 6:
+                continue
+            pen = ControlBoundsPen(None)
+            glyph.draw(pen)
+            if pen.bounds is None:
+                out.add(name)
+        except Exception:
+            continue
+    return out
+
+
 def _extract_program_codes(
     font_bytes: bytes, kind: str, code_len: int, cid_to_gid_identity: bool,
     encoding_names: Optional[Dict[int, str]] = None,
     cid_to_gid: Optional[bytes] = None,
+    blanks: frozenset = frozenset(),
 ) -> Tuple[Optional[Set[int]], Optional[str]]:
     """
     Open the embedded font file and work out which *PDF codes* really have a
-    drawn glyph behind them.
+    drawn glyph behind them. `blanks`: codes that are spaces, hence undrawn.
     """
     try:
         from fontTools.ttLib import TTFont
@@ -352,25 +374,31 @@ def _extract_program_codes(
             cff.decompile(io.BytesIO(font_bytes), None)
             td = cff[cff.fontNames[0]]
             charset = list(getattr(td, "charset", []) or [])
+            # Subsetters that keep glyph numbers leave an empty outline behind
+            # every glyph they drop: listed in the charset, invisible on paper.
+            empty = _empty_cff_glyphs(td, charset)
             if getattr(td, "ROS", None) is not None:
                 # CFF CIDFont: the charset holds CIDs (cidXXXX)
                 cids: Set[int] = set()
                 for i, nm in enumerate(charset):
+                    cid = i
                     if isinstance(nm, str) and nm.startswith("cid"):
                         try:
-                            cids.add(int(nm[3:]))
+                            cid = int(nm[3:])
                         except ValueError:
-                            cids.add(i)
-                    else:
-                        cids.add(i)
+                            pass
+                    if nm not in empty or cid in blanks:
+                        cids.add(cid)
                 return cids, None
             names = set(charset)
             if encoding_names:
-                return {c for c, n in encoding_names.items() if n in names}, None
+                return {c for c, n in encoding_names.items() if n in names
+                        and (n not in empty or c in blanks)}, None
             # with no explicit encoding: fall back on the unicode of the names
             out: Set[int] = set()
             for i, nm in enumerate(charset):
-                out.add(i)
+                if nm not in empty or i in blanks:
+                    out.add(i)
             return out, None
         else:
             return None, "font format not analysable (%s)" % kind
@@ -766,7 +794,8 @@ def analyze_font(key: str, font_obj, cache: Dict[str, FontInfo]) -> FontInfo:
     if font_bytes and file_kind:
         fi.program_codes, fi.program_error = _extract_program_codes(
             font_bytes, file_kind, fi.code_len, cid_identity, enc_names,
-            fi.cid_to_gid
+            fi.cid_to_gid,
+            frozenset(c for c, u in fi.to_unicode.items() if u.isspace())
         )
     elif not fi.embedded:
         fi.program_error = "font not embedded (system metrics)"

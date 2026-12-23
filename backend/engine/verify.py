@@ -48,6 +48,7 @@ class PageVerdict:
     max_delta_outside: int
     integrity: float                 # 1.0 = perfect
     boxes: List[List[float]] = field(default_factory=list)
+    text_still: bool = False         # see _text_still
 
     @property
     def clean(self) -> bool:
@@ -69,7 +70,7 @@ class PageVerdict:
         ppm = self.unexpected_pixels / max(1, self.total_pixels) * 1e6
         if ppm < NEGLIGIBLE_PPM and self.unexpected_pixels < 400:
             return "negligible"
-        return "drift"
+        return "negligible" if self.text_still else "drift"
 
     def to_dict(self) -> dict:
         return {
@@ -337,6 +338,55 @@ def collect_boxes(doc: fitz.Document, page_number: int,
     return out
 
 
+# Below this, in points, a glyph has not moved: MuPDF rounds the widths of a font
+# to the thousandth of an em, which adds up to a hundredth of a point after a
+# replacement and is enough to redraw the edges of the letters that follow.
+_STILL_PT = 0.05
+
+
+def _text_still(before: fitz.Document, after: fitz.Document, page_number: int,
+                boxes: Sequence[Sequence[float]], outside: np.ndarray,
+                sx: float, sy: float) -> bool:
+    """
+    Are the pixels that differ outside the expected regions only the edges of
+    letters that did not move? Every glyph out there must have its twin at the
+    same place, and no pixel may differ away from a glyph.
+    """
+    def glyphs(doc):
+        page = doc[page_number]
+        m = page.rotation_matrix
+        out = []
+        for span in page.get_texttrace():
+            if span.get("type") == 3:
+                continue
+            for cp, _gid, origin, box in span["chars"]:
+                p, r = fitz.Point(origin) * m, fitz.Rect(box) * m
+                out.append((cp, p.x, p.y, (r.x0, r.y0, r.x1, r.y1)))
+        return out
+
+    def expected(g):
+        x, y = (g[3][0] + g[3][2]) / 2.0, (g[3][1] + g[3][3]) / 2.0
+        return any(b[0] <= x <= b[2] and b[1] <= y <= b[3] for b in boxes)
+
+    def twins(some, others):
+        places: Dict[tuple, list] = {}
+        for cp, x, y, _r in others:
+            places.setdefault((cp, int(x), int(y)), []).append((x, y))
+        for g in some:
+            cp, x, y, _r = g
+            if not any(abs(x - u) < _STILL_PT and abs(y - v) < _STILL_PT
+                       for i in {int(x - _STILL_PT), int(x + _STILL_PT)}
+                       for j in {int(y - _STILL_PT), int(y + _STILL_PT)}
+                       for u, v in places.get((cp, i, j), ())) and not expected(g):
+                return False
+        return True
+
+    a, b = glyphs(before), glyphs(after)
+    if not twins(a, b) or not twins(b, a):
+        return False
+    return not (outside & ~_boxes_to_mask([g[3] for g in a], outside.shape, sx, sy)).any()
+
+
 def compare_pages(before: fitz.Document, after: fitz.Document,
                   page_number: int, boxes_pt: Sequence[Sequence[float]],
                   dpi: int = 110) -> PageVerdict:
@@ -361,7 +411,7 @@ def compare_pages(before: fitz.Document, after: fitz.Document,
     total = int(a.size)
     max_out = int(diff[outside].max()) if n_out else 0
 
-    return PageVerdict(
+    verdict = PageVerdict(
         page=page_number,
         width=a.shape[1], height=a.shape[0], total_pixels=total,
         changed_pixels=int(changed.sum()),
@@ -371,6 +421,10 @@ def compare_pages(before: fitz.Document, after: fitz.Document,
         integrity=1.0 - (n_out / total),
         boxes=[list(b) for b in boxes_pt],
     )
+    if verdict.severity == "drift":
+        verdict.text_still = _text_still(before, after, page_number, boxes_pt,
+                                         outside, sx, sy)
+    return verdict
 
 
 def diff_image(before: fitz.Document, after: fitz.Document, page_number: int,

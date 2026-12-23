@@ -93,3 +93,51 @@ def test_explicit_push_overflow_is_rejected_by_verification():
                    fits={'p0-1':'push'},anchors={'p0-1':'left'})
     assert result.verification['acceptable'] is False
     assert result.verification['outside_page_glyphs'] > 0
+
+
+def pieces(*parts, size=12):
+    """One line where every piece has a position of its own: (text, size, rise)."""
+    doc = fitz.open(); page = doc.new_page(); x = 72
+    for part in parts:
+        text, fs, rise = part if isinstance(part, tuple) else (part, size, 0)
+        page.insert_text((x, 100 - rise), text, fontsize=fs)
+        x += fitz.get_text_length(text, fontsize=fs)
+    return doc.tobytes()
+
+
+def drawn(raw):
+    """Glyphs from left to right, and those drawn over their neighbour."""
+    with fitz.open(stream=raw, filetype='pdf') as doc:
+        glyphs = sorted((c[2][0], c[3], chr(c[0])) for s in doc[0].get_texttrace() for c in s['chars'])
+    text = ''.join(g[2] for g in glyphs)
+    return text, [a[2] + b[2] for a, b in zip(glyphs, glyphs[1:]) if a[1][2] > b[1][0] + 1]
+
+
+@pytest.mark.parametrize('rules, expected', [
+    ([('Jean Dupont', 'Christophe Alexandre Martin')],
+     'Contrat avec Christophe Alexandre Martin habitant Paris'),
+    ([('Jean Dupont', 'Al Li')], 'Contrat avec Al Li habitant Paris'),
+    # Both edits of a line must survive, whichever way each could be written.
+    ([('Jean Dupont', 'Christophe Alexandre Martin'), ('Paris', 'Marseille')],
+     'Contrat avec Christophe Alexandre Martin habitant Marseille'),
+])
+def test_longer_text_pushes_pieces_positioned_on_their_own(rules, expected):
+    raw = pieces('Contrat avec ', 'Jean Dupont', ' habitant Paris')
+    result = process(raw, [Finder(id=str(i), query=q, replace=r) for i, (q, r) in enumerate(rules)])
+    assert (result.applied, result.refused) == (len(rules), 0)
+    assert result.verification['severity'] == 'exact'
+    assert drawn(result.pdf_bytes) == (expected, [])
+
+
+def test_exponent_follows_the_text_it_goes_with():
+    raw = pieces('the area x', ('2', 7, 5), ' and the rest')
+    result = process(raw, [Finder(id='a', query='area', replace='total surface')])
+    assert result.applied == 1 and result.verification['severity'] == 'exact'
+    assert drawn(result.pdf_bytes) == ('the total surface x2 and the rest', [])
+
+
+def test_text_is_condensed_rather_than_drawn_over_the_next_column():
+    raw = make_pdf([(72, 100, 'Total due', False), (135, 100, '4,000.00', False)])
+    result = process(raw, [Finder(id='a', query='Total', replace='Grand total amount')])
+    assert result.applied == 1 and drawn(result.pdf_bytes)[1] == []
+    assert '4,000.00' in text_of(result.pdf_bytes)

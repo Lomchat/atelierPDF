@@ -35,6 +35,19 @@ MONTHS_EN = ["january", "february", "march", "april", "may", "june", "july",
              "august", "september", "october", "november", "december"]
 MONTHS_EN_ABBR = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug",
                   "sep", "oct", "nov", "dec"]
+MONTHS_HE = ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי",
+             "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"]
+# "23 בדצמבר 2026": the usual spelling glues "in" to the month. It is treated as
+# a language of its own, so that the output keeps whichever form it found.
+MONTHS_HE_IN = ["ב" + m for m in MONTHS_HE]
+
+# language -> (full names, abbreviations)
+MONTH_TABLES = {
+    "fr": (MONTHS_FR, MONTHS_FR_ABBR),
+    "en": (MONTHS_EN, MONTHS_EN_ABBR),
+    "he": (MONTHS_HE, MONTHS_HE),
+    "he-in": (MONTHS_HE_IN, MONTHS_HE_IN),
+}
 
 
 def _strip_accents(s: str) -> str:
@@ -54,6 +67,10 @@ def _build_month_lookup() -> Dict[str, Tuple[int, str, bool]]:
     for i, n in enumerate(MONTHS_EN_ABBR):
         out.setdefault(_strip_accents(n), (i + 1, "en", True))
     out.setdefault("sept", (9, "en", True))
+    for lang, prefix in (("he", ""), ("he-in", "ב")):
+        for i, n in enumerate(MONTHS_HE):
+            out[prefix + n] = (i + 1, lang, False)
+        out[prefix + "מרס"] = (3, lang, False)      # the other spelling of March
     return out
 
 
@@ -62,7 +79,7 @@ MONTH_LOOKUP = _build_month_lookup()
 _ALL_MONTH_WORDS = sorted(
     set(MONTHS_FR + MONTHS_FR_ABBR + MONTHS_EN + MONTHS_EN_ABBR)
     | {_strip_accents(w) for w in MONTHS_FR + MONTHS_FR_ABBR}
-    | {"sept"},
+    | {"sept", "מרס", "במרס"} | set(MONTHS_HE + MONTHS_HE_IN),
     key=len, reverse=True,
 )
 _MONTH_ALT = "|".join(re.escape(w) for w in _ALL_MONTH_WORDS)
@@ -130,10 +147,7 @@ class DateFormat:
     month_accents: bool = True
 
     def _month_word(self, month: int) -> str:
-        table = (MONTHS_FR_ABBR if self.month_style == "abbr" else MONTHS_FR) \
-            if self.month_lang == "fr" else \
-            (MONTHS_EN_ABBR if self.month_style == "abbr" else MONTHS_EN)
-        w = table[month - 1]
+        w = MONTH_TABLES[self.month_lang][self.month_style == "abbr"][month - 1]
         if not self.month_accents:
             w = _strip_accents(w)
         if self.month_case == "title":
@@ -343,9 +357,7 @@ def _uses_accents(word: str, month: int, lang: str, abbr: bool) -> bool:
     """
     if word != _strip_accents(word):
         return True
-    table = (MONTHS_FR_ABBR if abbr else MONTHS_FR) if lang == "fr" \
-        else (MONTHS_EN_ABBR if abbr else MONTHS_EN)
-    canonical = table[month - 1]
+    canonical = MONTH_TABLES[lang][abbr][month - 1]
     return canonical == _strip_accents(canonical)
 
 

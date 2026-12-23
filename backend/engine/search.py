@@ -23,11 +23,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .bidi import strip_controls
+
 # Character families considered equivalent in loose mode.
 _LOOSE_CLASSES = [
-    "'‘’ʼ´`",                 # apostrophes
-    "-‐‑‒–—−",      # dashes
-    '"“”«»',                  # quotes
+    "'‘’ʼ´`\u05f3",           # apostrophes, geresh
+    "-‐‑‒–—−\u05be",  # dashes, maqaf
+    '"“”«»\u05f4',            # quotes, gershayim
 ]
 
 _DOLLAR_REF = re.compile(r"\$(\d{1,2})|\$\{(\w+)\}")
@@ -55,7 +57,12 @@ class Finder:
                 return re.compile(self.query, flags | re.UNICODE)
             except re.error:
                 return None
-        pattern = _literal_pattern(self.query, self.loose)
+        # Pasted right-to-left text carries invisible direction marks, which no
+        # PDF contains.
+        query = strip_controls(self.query)
+        if not query:
+            return None
+        pattern = _literal_pattern(query, self.loose)
         if self.whole_word:
             pattern = r"(?<![\wÀ-ɏ])" + pattern + r"(?![\wÀ-ɏ])"
         try:

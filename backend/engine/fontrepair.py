@@ -44,6 +44,9 @@ FONT_DIRS = [
 
 _NAME_CLEAN = re.compile(r"[^a-z0-9]")
 
+# pdf-lib and others tell embedded copies apart with a number: "Arial-Bold-4734"
+_COPY_NUMBER = re.compile(r"-\d+$")
+
 
 def _norm(s: str) -> str:
     return _NAME_CLEAN.sub("", (s or "").lower())
@@ -175,8 +178,8 @@ class FontLibrary:
         """Find the font file matching a PDF /BaseFont."""
         self.scan()
         raw = (base_font or "").split("+")[-1]
-        candidates = [raw, raw.replace(",", "-"), raw.split(",")[0],
-                      raw.split("-")[0]]
+        candidates = [raw, raw.replace(",", "-"), _COPY_NUMBER.sub("", raw),
+                      raw.split(",")[0], raw.split("-")[0]]
 
         for c in candidates:
             e = self.by_key.get(_norm(c))
@@ -204,16 +207,25 @@ class FontLibrary:
         return self._fontconfig(raw)
 
     @staticmethod
-    def _fontconfig(name: str) -> Optional[FontFileEntry]:
-        """Last resort: ask fontconfig for the nearest neighbour.
+    def _fontconfig(name: str, char: str = "") -> Optional[FontFileEntry]:
+        """Last resort: ask fontconfig for the nearest neighbour, in the same
+        weight, and able to draw `char` if one is given.
 
         Careful, fc-match *always* answers something. So it is no longer the
         original font but an approximation — the caller has to say so.
         """
+        name = _COPY_NUMBER.sub("", name)
+        pattern = re.split(r"[-,]", name)[0].replace(":", "")
+        if re.search(r"bold|black|heavy", name, re.I):
+            pattern += ":bold"
+        if re.search(r"italic|oblique", name, re.I):
+            pattern += ":italic"
+        if char:
+            pattern += ":charset=%x" % ord(char)
         try:
             out = subprocess.run(
                 ["fc-match", "-f", "%{file}\t%{postscriptname}\t%{family}",
-                 name.replace("-", " ")],
+                 pattern],
                 capture_output=True, timeout=5, text=True)
             if out.returncode != 0 or not out.stdout.strip():
                 return None
@@ -356,7 +368,8 @@ def repair_font(pdf: pikepdf.Pdf, font_obj, fi: FontInfo, needed: Sequence[str],
         lib = library or default_library()
         entry = lib.find(fi.base_font or fi.display_name)
         if entry is not None:
-            exact = _norm(entry.ps_name) == _norm((fi.base_font or "").split("+")[-1]) \
+            exact = _norm(entry.ps_name) == _norm(
+                _COPY_NUMBER.sub("", (fi.base_font or "").split("+")[-1])) \
                 or _norm(entry.full_name) == _norm(fi.display_name)
     if entry is None:
         return RepairResult(ok=False, reason="no source font found for \"%s\""
@@ -391,6 +404,16 @@ def repair_font(pdf: pikepdf.Pdf, font_obj, fi: FontInfo, needed: Sequence[str],
         src = TTFont(entry.path, fontNumber=entry.index, ignoreDecompileErrors=True)
     except Exception as e:
         return RepairResult(ok=False, reason="source font unreadable: %s" % e)
+
+    # The right font may still lack the script: Noto Sans has no Hebrew, its
+    # sister Noto Sans Hebrew does. A neighbour then beats a refusal.
+    lost = [ch for ch in missing if ord(ch) not in (src.getBestCmap() or {})]
+    if lost and len(lost) == len(missing) and not source_path:
+        other = FontLibrary._fontconfig(fi.base_font or fi.display_name, lost[0])
+        if other is not None and other.path != entry.path:
+            src.close()
+            entry, exact = other, False
+            src = TTFont(entry.path, fontNumber=entry.index, ignoreDecompileErrors=True)
 
     try:
         return _inject_glyphs(pdf, sub, src, fi, missing, entry, exact,

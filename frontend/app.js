@@ -199,14 +199,14 @@ function renderMemory() {
     const on = active.has(k);
     const opts = [r.kind === 'regex' ? '.*' : '', r.case_sensitive ? 'Aa' : '',
                   r.whole_word ? 'word' : ''].filter(Boolean);
-    const title = `${r.query} → ${r.replace || '(empty)'}` +
+    const title = `\u2068${r.query}\u2069 → \u2068${r.replace || '(empty)'}\u2069` +
       (r.n > 1 ? ` · used ${r.n} times` : '');
     return `<span class="mem${on ? ' on' : ''}" data-k="${esc(k)}">
       <button class="mem-label" data-act="toggle" data-k="${esc(k)}"
               aria-pressed="${on}" title="${esc(title)}">
-        <span class="mem-q">${esc(r.query)}</span>
+        <span class="mem-q" dir="auto">${esc(r.query)}</span>
         <span class="mem-arrow">→</span>
-        <span class="mem-r">${esc(r.replace || '∅')}</span>
+        <span class="mem-r" dir="auto">${esc(r.replace || '∅')}</span>
         ${opts.map(o => `<span class="mem-opt">${esc(o)}</span>`).join('')}
       </button>
       <button class="mem-del" data-act="forget" data-k="${esc(k)}"
@@ -741,11 +741,11 @@ function renderRuleList() {
       const rx = f.kind === 'regex';
       return `<div class="rule" data-id="${rid}">
         <div class="rule-fields">
-          <input class="rule-in" type="text" spellcheck="false"
+          <input class="rule-in" type="text" dir="auto" spellcheck="false"
                  data-fkey="q:${rid}" data-rid="${rid}" data-f="query"
                  placeholder="text to find" value="${esc(f.query)}">
           <div class="rule-to"><span>→</span>
-            <input class="rule-in" type="text" spellcheck="false"
+            <input class="rule-in" type="text" dir="auto" spellcheck="false"
                    data-fkey="r:${rid}" data-rid="${rid}" data-f="replace"
                    placeholder="replace with" value="${esc(f.replace)}">
           </div>
@@ -917,7 +917,7 @@ function renderOccList() {
 
       const shown = sim ? sim.new : (ovOf(o) || o.target || '');
       const newTxt = shown
-        ? `<span class="occ-arrow">→</span><span class="occ-new${sim && !sim.ok && !(sim.repairable && $('#optRepair').checked) ? ' bad' : ''}">${esc(shown)}</span>`
+        ? `<span class="occ-arrow">→</span><span class="occ-new${sim && !sim.ok && !(sim.repairable && $('#optRepair').checked) ? ' bad' : ''}" dir="auto">${esc(shown)}</span>`
         : '';
 
       const why = (selected && sim && sim.fit_reason)
@@ -927,7 +927,7 @@ function renderOccList() {
         (Math.abs(sim.width_delta || 0) > 0.01 || fitOf(o) !== 'auto'))
         ? fitPicker(o, sim) : '';
 
-      const free = `<div class="occ-manual"><input type="text" spellcheck="false"
+      const free = `<div class="occ-manual"><input type="text" dir="auto" spellcheck="false"
             data-fkey="o:${esc(o.id)}" data-ov="${esc(o.id)}"
             value="${esc(ovOf(o))}" placeholder="custom text (optional)"></div>`;
 
@@ -935,11 +935,11 @@ function renderOccList() {
                    data-id="${esc(o.id)}"${sim && sim.fit_reason ? ` title="${esc(sim.fit_reason)}"` : ''}>
         <div class="occ-top">
           <input type="checkbox" data-check="${esc(o.id)}" ${on ? 'checked' : ''}>
-          <span class="occ-raw">${esc(o.raw)}</span>
+          <span class="occ-raw" dir="auto">${esc(o.raw)}</span>
           ${newTxt}
           <span class="occ-page">p.${o.page + 1}</span>
         </div>
-        <div class="occ-ctx">…${esc(o.context_before)}<b>${esc(o.raw)}</b>${esc(o.context_after)}…</div>
+        <div class="occ-ctx" dir="auto">…${esc(o.context_before)}<b>${esc(o.raw)}</b>${esc(o.context_after)}…</div>
         <div class="occ-badges">${badges.join('')}</div>
         ${why}
         ${picker}
@@ -1274,13 +1274,15 @@ function drawOverlay(only) {
       d.style.top    = (o.bbox[1] * sy - 2) + 'px';
       d.style.width  = ((o.bbox[2] - o.bbox[0]) * sx + 4) + 'px';
       d.style.height = ((o.bbox[3] - o.bbox[1]) * sy + 4) + 'px';
-      d.title = o.raw + (sim ? ` → ${sim.new}` : (o.target ? ` → ${o.target}` : ''));
+      // Isolates keep "old → new" in that order when either is right-to-left.
+      const to = sim ? sim.new : o.target;
+      d.title = `\u2068${o.raw}\u2069` + (to ? ` → \u2068${to}\u2069` : '');
       if (sim && S.selected === o.id) {
         const tag = document.createElement('div');
         tag.className = 'hl-tag';
         const repairing = sim.repairable && $('#optRepair').checked;
         tag.textContent = (sim.ok || repairing)
-          ? `→ ${sim.new}` : `✕ ${sim.reason || 'blocked'}`;
+          ? `→ \u2068${sim.new}\u2069` : `✕ ${sim.reason || 'blocked'}`;
         d.appendChild(tag);
       }
       d.addEventListener('click', () => selectOcc(o.id));
@@ -1798,7 +1800,7 @@ function renderReport(out) {
   if (refused.length) {
     html += `<div class="repair bad"><div class="repair-k">⚠ ${refused.length} blocked</div>
       <div class="repair-v">${refused.slice(0, 4).map(r =>
-        `<div><span class="mono">${esc(r.old)}</span>${S.docs.length > 1 && r.doc ? ` <span style="color:var(--dimmer)">(${esc(r.doc)})</span>` : ''} — ${esc(r.reason || '')}</div>`).join('')}
+        `<div><bdi class="mono">${esc(r.old)}</bdi>${S.docs.length > 1 && r.doc ? ` <span style="color:var(--dimmer)">(${esc(r.doc)})</span>` : ''} — ${esc(r.reason || '')}</div>`).join('')}
       ${refused.length > 4 ? `<div>… and ${refused.length - 4} more</div>` : ''}</div></div>`;
   }
 
