@@ -56,6 +56,17 @@ _BLANK_EM = 0.25
 # Exponents, indices, footnote marks: smaller than the text, off its baseline by
 # at most this, and this close to what they go with (in ems).
 _RAISED_SIZE, _RAISED_EM, _RAISED_GAP = 0.85, 0.6, 0.3
+# How much a full line may be tightened before new text has to be condensed: its
+# blanks down to this width in ems, or this share of what they were, then every
+# letter by a few percent, which the eye does not catch. When the new text would
+# still stand out, below _FRESH, the whole line gives up to _LINE_SCALE_MAX: a
+# line that is evenly narrow reads better than one crushed word.
+_BLANK_FLOOR_EM, _BLANK_FLOOR = 0.17, 0.6
+_LINE_SCALE, _LINE_SCALE_MAX, _FRESH = 0.94, 0.86, 0.9
+# Distance kept from a neighbouring text, in ems.
+CLEAR_EM = 0.55
+# A line at least this long, in ems, can be one of a justified paragraph.
+_COLUMN_EM = 15.0
 # What letters cover above and below their baseline, in ems.
 _INK_TOP, _INK_BOTTOM = 0.7, 0.2
 # Below this (text units), a displacement is rounding noise.
@@ -167,6 +178,8 @@ class _Atom:
     last: int
     x0: float = 0.0
     x1: float = 0.0
+    ink0: float = 0.0          # the same, without the spaces at both ends
+    ink1: float = 0.0
     perp: float = 0.0
     em: float = 0.0
     axis: Optional[Tuple[float, float]] = None     # None = leave it alone
@@ -199,6 +212,14 @@ def _place(unit, a: _Atom) -> _Atom:
     a.axis = (ux, uy)
     a.x0 = m[4] * ux + m[5] * uy
     a.x1 = a.x0 + op.total_advance() * k
+    a.ink0, a.ink1 = a.x0, a.x1
+    if op.text and not op.text.isspace():
+        i, j = 0, len(op.codes)
+        while op.texts[i].isspace():
+            i += 1
+        while op.texts[j - 1].isspace():
+            j -= 1
+        a.ink0, a.ink1 = a.x0 + op.offset_at(i) * k, a.x0 + op.offset_at(j) * k
     a.perp = m[5] * ux - m[4] * uy
     a.em = op.fsize * k
     return a
@@ -224,7 +245,7 @@ def _chains(unit, atoms: List[_Atom]) -> List[List[_Atom]]:
             for chain in open_:
                 end = chain[-1]
                 same = unit.ops[end.op].instr == unit.ops[a.op].instr
-                gap = (a.x0 - end.x1) / a.em
+                gap = max(a.x0 - end.x1, min(0.0, a.ink0 - end.ink1)) / a.em
                 if _JOIN_MIN <= gap <= (_JOIN_SAME_INSTR if same else _JOIN_MAX) \
                         and (best is None or abs(gap) < best[0]):
                     best = (abs(gap), chain)
@@ -415,7 +436,7 @@ def _rows(unit) -> Dict[int, List[Tuple[int, int]]]:
             end, pieces = recent[n]
             if abs(end.axis[0] - head.axis[0]) + abs(end.axis[1] - head.axis[1]) < 1e-3 \
                     and abs(end.perp - head.perp) < max(0.1, end.em * 0.04) \
-                    and _JOIN_MIN * end.em <= head.x0 - _reach(unit, end, head.x0) \
+                    and _JOIN_MIN * end.em <= head.ink0 - _reach(unit, end, head.x0) \
                     < _JOIN_MAX * end.em:
                 pieces.append(row[0])
                 row = pieces
@@ -428,7 +449,7 @@ def _rows(unit) -> Dict[int, List[Tuple[int, int]]]:
 
 def _reach(unit, end: _Atom, until: float) -> float:
     """How far a line goes past its last block, thanks to what is attached to it."""
-    edge = end.x1
+    edge = end.ink1
     for a, limit in sorted(_neighbours(unit, end.axis, end.perp, end.em),
                            key=lambda n: n[0].x0):
         if a.x0 >= until:
@@ -472,6 +493,17 @@ def has_attached(unit, last: int, stop: int) -> bool:
 
 
 @dataclass
+class Squeeze:
+    """How a block that has become too long is brought back within its room."""
+
+    blanks: float                     # share of what its blanks can give, 0 to 1
+    scale: float                      # horizontal scale of all its letters
+    fresh: float                      # additional scale of the new text
+    cells: range
+    extent: Tuple[float, float]
+
+
+@dataclass
 class LineEdit:
     """What becomes of one line: the cells [lo, hi) are redrawn as `text`."""
 
@@ -481,6 +513,9 @@ class LineEdit:
     text: str                         # from left to right
     em: float = 1.0
     # Set by the document layer, which alone knows the page.
+    near: Optional[float] = None      # blank next to the text
+    free: Optional[float] = None      # room for the line to grow
+    # Set by share_room, from the two above and the rest of the line.
     gap: Optional[float] = None
     room: Optional[float] = None
     # Set by the planning.
@@ -491,9 +526,15 @@ class LineEdit:
     blank: float = _BLANK_EM          # width of a space no font can draw, in ems
     push: float = 0.0                 # displacement of what follows
     carried: float = 0.0              # displacement due to the rest of the line
-    # What a longer text pushes away, see _find_tail.
+    auto: bool = True                 # the user did not impose a width
+    left: bool = False                # grows to the left: hangs from its right edge
+    # The rest of its block: what a longer text pushes away, and what stands
+    # before, see _find_block. `attached` and `held` are the exponents of each.
     followers: range = range(0)
     attached: List[_Atom] = field(default_factory=list)
+    before: range = range(0)
+    held: List[_Atom] = field(default_factory=list)
+    squeeze: Optional[Squeeze] = None
     runs: List[tuple] = field(default_factory=list)
     repairs: List[tuple] = field(default_factory=list)   # (font, missing character)
 
@@ -517,6 +558,8 @@ class LineEdit:
     @property
     def extent(self) -> Tuple[float, float]:
         """Part of the baseline that is expected to change."""
+        if self.squeeze:
+            return self.squeeze.extent
         lo, hi = min(self.x0, self.x), max(self.x1, self.x + self.width)
         if self.push and self.tail:
             lo = min(lo, self.tail[0] + min(0.0, self.push))
@@ -620,40 +663,133 @@ def make_edits(unit, start: int, end: int, target: str
             return [], "no real character in the span"
         host = unit.ops[real.op]
         e.em = host.fsize * unit_length(host)
-        _find_tail(unit, e)
+        e.left = e.line.rtl
+        _find_block(unit, e)
     return edits, None
 
 
-def _find_tail(unit, e: LineEdit) -> None:
+def _find_block(unit, e: LineEdit) -> None:
     """
-    What follows a replacement on its line and has to move along: the text, up
-    to the first wide blank, and what is attached to it.
+    What surrounds a replacement on its line, up to the first wide blank on each
+    side. A longer text pushes one side; both are tightened if there is no room.
     """
-    cells, rtl = e.line.cells, e.line.rtl
-    beyond = range(e.lo - 1, -1, -1) if rtl else range(e.hi, len(cells))
+    e.followers, e.attached = _walk(unit, e, e.left)
+    e.before, e.held = _walk(unit, e, not e.left)
+
+
+def _walk(unit, e: LineEdit, left: bool) -> Tuple[range, List[_Atom]]:
+    """The cells on one side of a replacement, and what is attached to them."""
+    cells = e.line.cells
+    beyond = range(e.lo - 1, -1, -1) if left else range(e.hi, len(cells))
     # Distances are counted away from the replacement, whatever the direction.
-    away = (lambda x0, x1: (-x1, -x0)) if rtl else (lambda x0, x1: (x0, x1))
+    away = (lambda x0, x1: (-x1, -x0)) if left else (lambda x0, x1: (x0, x1))
     start = edge = away(e.x0, e.x1)[1]
     items = [away(cells[i].x0, cells[i].x1) + (_JOIN_SAME_INSTR, i, None) for i in beyond]
     items += [away(a.x0, a.x1) + (limit, -1, a) for a, limit
               in _neighbours(unit, e.line.axis, e.line.offset, e.em)]
-    e.attached, last = [], None
+    attached: List[_Atom] = []
+    skipped: List[Tuple[float, _Atom]] = []
+    last = None
     for near, far, limit, i, atom in sorted(items, key=lambda t: t[:2]):
         if near < start + _JOIN_MIN * e.em and atom is not None:
             continue
         if near - edge >= limit * e.em:
             if atom is None:
                 break
+            skipped.append((near, atom))
             continue
         edge = max(edge, far)
         if atom is None:
-            last = i if last is None else min(last, i) if rtl else max(last, i)
+            last = i if last is None else min(last, i) if left else max(last, i)
+            # Whatever stands between two words of the line goes with them
+            attached += [a for x, a in skipped if x < near]
+            skipped = [(x, a) for x, a in skipped if x >= near]
         else:
-            e.attached.append(atom)
+            attached.append(atom)
     if last is None:
-        e.followers = range(0)
-    else:
-        e.followers = range(last, e.lo) if rtl else range(e.hi, last + 1)
+        return range(e.lo, e.lo) if left else range(e.hi, e.hi), attached
+    return range(last, e.lo) if left else range(e.hi, last + 1), attached
+
+
+def turn(e: LineEdit) -> None:
+    """Makes a replacement grow towards the other side."""
+    e.left = not e.left
+    e.followers, e.before = e.before, e.followers
+    e.attached, e.held = e.held, e.attached
+
+
+def flush_right(unit, axis, offset: float, lo: float, hi: float) -> bool:
+    """
+    Does a short text spanning [lo, hi] hang from its right edge, as amounts in
+    a table do? Others then end at the same place without starting together.
+    """
+    if unit.extents is None:
+        unit.extents = _extents(unit)
+    rows = [r for r in unit.extents if abs(r[0][0] - axis[0]) + abs(r[0][1] - axis[1]) < 1e-3]
+    if not rows or hi - lo > 0.4 * (max(r[3] for r in rows) - min(r[2] for r in rows)):
+        return False
+    others = [r for r in rows if abs(r[1] - offset) > 1.0]
+    right = sum(1 for r in others if abs(r[3] - hi) < 0.6 and abs(r[2] - lo) > 1.0)
+    left = sum(1 for r in others if abs(r[2] - lo) < 0.6 and abs(r[3] - hi) > 1.0)
+    return right >= 2 and right > left
+
+
+def hangs_right(unit, first: int, last: int) -> bool:
+    """The same, for the line of unit.text[first:last]."""
+    _a, stop, _b, _c = View(unit.text).segments(first, last)[-1]
+    start = unit.text.rfind("\n", 0, first) + 1
+    atoms = [a for a in _atoms(unit, start, stop) if a.axis]
+    return bool(atoms) and flush_right(unit, atoms[0].axis, atoms[0].perp,
+                                       min(a.ink0 for a in atoms), max(a.ink1 for a in atoms))
+
+
+def _extents(unit) -> List[tuple]:
+    """(axis, baseline, start, end, em) of every block of the unit, spaces aside."""
+    out = []
+    rows = unit.rows if unit.rows is not None else _rows(unit)
+    for row in {id(r): r for r in rows.values()}.values():
+        blocks: List[List[_Atom]] = []
+        for a in (a for first, last in row for a in _atoms(unit, first, last)):
+            if a.axis is None or unit.ops[a.op].text.isspace():
+                continue
+            if blocks and a.ink0 - blocks[-1][-1].ink1 < _JOIN_SAME_INSTR * a.em:
+                blocks[-1].append(a)
+            else:
+                blocks.append([a])
+        out += [(b[0].axis, b[0].perp, min(a.ink0 for a in b), max(a.ink1 for a in b), b[0].em)
+                for b in blocks]
+    return out
+
+
+def column_of(unit, axis, lo: float, hi: float) -> Optional[Tuple[float, float]]:
+    """
+    The edges of the column of text a line belongs to, None if it is no column.
+    Justified lines give them away: many start together and end together.
+    """
+    if unit.extents is None:
+        unit.extents = _extents(unit)
+    if unit.columns is None:
+        lines: Dict[tuple, List[tuple]] = {}
+        for ax, _perp, x0, x1, em in unit.extents:
+            if x1 - x0 > _COLUMN_EM * em:
+                lines.setdefault((round(ax[0], 2), round(ax[1], 2), round(x0), round(x1)),
+                                 []).append((x0, x1))
+        unit.columns = [(k[0], k[1], min(x0 for x0, _x in v), max(x1 for _x, x1 in v))
+                        for k, v in lines.items() if len(v) >= 3]
+    inside = [(x1 - x0, x0, x1) for ax, ay, x0, x1 in unit.columns
+              if abs(ax - axis[0]) + abs(ay - axis[1]) < 0.02
+              and lo > x0 - 2.0 and hi < x1 + 2.0]
+    return min(inside)[1:] if inside else None
+
+
+def ink_extent(e: LineEdit) -> Tuple[float, float]:
+    """Where the block of a replacement starts and ends, spaces aside."""
+    cells = [c for i, c in enumerate(e.line.cells)
+             if (i in e.before or i in e.followers or e.lo <= i < e.hi)
+             and not c.char.isspace()]
+    around = e.attached + e.held
+    return (min([c.x0 for c in cells] + [a.x0 for a in around], default=e.x0),
+            max([c.x1 for c in cells] + [a.x1 for a in around], default=e.x1))
 
 
 def _neighbours(unit, axis, offset: float, em: float) -> List[Tuple[_Atom, float]]:
@@ -825,9 +961,10 @@ def _choose_fonts(unit, edit: LineEdit, host) -> None:
             add(op, ch)
 
 
-def _usual_blank(line: Line, em: float) -> float:
+def _usual_blank(e: LineEdit) -> float:
     """Width of the blanks the line itself makes without a space glyph, in ems."""
-    widths = sorted((c.x1 - c.x0) / em for c in line.cells if c.phys is None)
+    widths = sorted((c.x1 - c.x0) / e.em for c in e.line.cells
+                    if c.phys is None and _empty(c, e.attached + e.held))
     return min(widths[len(widths) // 2], 0.5) if widths else _BLANK_EM
 
 
@@ -875,35 +1012,92 @@ def _measure(unit, e: LineEdit) -> float:
     """Chooses the fonts of a new text. Returns its natural width."""
     host = unit.ops[next(c.op for c in e.line.cells[e.lo:e.hi] if c.phys is not None)]
     _choose_fonts(unit, e, host)
-    e.blank = _usual_blank(e.line, e.em)
+    e.blank = _usual_blank(e)
     return sum(e.blank * e.em * len(text) if op is None
                else unit_length(host) * _advance(op, text, host) for op, text in e.runs)
 
 
 def share_room(unit, edits: Sequence[LineEdit]) -> None:
     """
-    Splits the margin of a line between its replacements: what the shorter ones
-    free, then first come, first served. An equal split would condense them all
-    where most of them fit.
+    Settles together the replacements of one line, block by block: whether they
+    all fit in the room there is, and how to make them fit otherwise.
     """
-    growing, freed = [], 0.0
-    for e in edits:
-        delta = 0.0 if fits_in_place(unit, e) else _measure(unit, e) - (e.x1 - e.x0)
-        if delta > 0:
-            growing.append((e, delta))
-        elif e.tail:
-            freed -= delta
-    if len(growing) + (freed > 0) < 2:
+    groups: List[List[LineEdit]] = []
+    for e in sorted(edits, key=lambda e: e.lo):
+        if groups and any(e.lo in side for side in (groups[-1][0].followers,
+                                                    groups[-1][0].before)):
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    for group in groups:
+        _share_block(unit, group)
+
+
+def _empty(cell: Cell, around: Sequence[_Atom]) -> bool:
+    """A blank with nothing in it: an unreadable symbol leaves one in the text."""
+    return cell.char.isspace() and not any(
+        a.x0 < cell.x1 - 0.1 and a.x1 > cell.x0 + 0.1 for a in around)
+
+
+def _slack(cell: Cell, em: float, around: Sequence[_Atom]) -> float:
+    """What a blank can give up."""
+    width = cell.x1 - cell.x0
+    if not _empty(cell, around):
+        return 0.0
+    return max(0.0, width - max(_BLANK_FLOOR_EM * em, _BLANK_FLOOR * width))
+
+
+def _around_block(group: Sequence[LineEdit]) -> List[_Atom]:
+    """The exponents and symbols of a block, each of them once."""
+    return list({a.op: a for e in group for a in e.attached + e.held}.values())
+
+
+def _share_block(unit, group: List[LineEdit]) -> None:
+    growth, fresh, needs = 0.0, 0.0, {}
+    for e in group:
+        e.squeeze, e.room, e.gap = None, e.free, e.near
+        needs[id(e)] = 0.0 if fits_in_place(unit, e) \
+            else _measure(unit, e) - (e.x1 - e.x0)
+        growth += needs[id(e)]
+        if needs[id(e)] > 0:
+            fresh += needs[id(e)] + e.x1 - e.x0
+    room = min((e.free or 0.0) for e in group)
+    missing = growth - room
+    if missing <= 0.05 or not all(e.auto for e in group):
+        for e in group:
+            e.room = room - growth + needs[id(e)]       # what the others leave
+            if e.gap is not None and not e.tail:
+                # The blank at the end shrinks with every push before it
+                e.gap = min(e.gap, e.room + CLEAR_EM * e.em)
         return
-    left = min((e.room or 0.0) for e, _d in growing) + freed
-    growing.sort(key=lambda g: g[0].lo, reverse=edits[0].line.rtl)
-    for e, delta in growing:
-        e.room = left
-        if e.gap is not None and not e.tail:
-            # The blank at the end of the line shrinks with every push before it
-            e.gap = min(e.gap, left + 0.35 * e.em)
-        if delta <= left:
-            left -= delta
+    if growth <= 0.03 * (fresh - growth):
+        return                       # stretching the new text will not show
+
+    one, em = group[0], group[0].em
+    cells = one.line.cells
+    block = range(min(one.before.start, one.followers.start, one.lo),
+                  max(one.before.stop, one.followers.stop, one.hi))
+    inside = {i for e in group for i in range(e.lo, e.hi)}
+    around = _around_block(group)
+    lo = min([cells[i].x0 for i in block] + [a.x0 for a in around])
+    hi = max([cells[i].x1 for i in block] + [a.x1 for a in around])
+    full = hi - lo + growth
+
+    slack = sum(_slack(cells[i], em, around) for i in block if i not in inside)
+    blanks = min(1.0, missing / slack) if slack > 0 else 0.0
+    missing -= blanks * slack
+    full -= blanks * slack
+    scale = min(1.0, max(_LINE_SCALE, 1.0 - missing / full))
+    while True:
+        left_over = missing - full * (1.0 - scale)
+        condensed = max(0.2, 1.0 - left_over / (fresh * scale)) if left_over > 0.01 else 1.0
+        if condensed >= _FRESH or scale <= _LINE_SCALE_MAX:
+            break
+        scale = max(_LINE_SCALE_MAX, scale - 0.005)
+    squeeze = Squeeze(blanks, scale, condensed, block,
+                      (lo - room, hi) if one.left else (lo, hi + room))
+    for e in group:
+        e.squeeze = squeeze
 
 
 def plan(unit, rep, res, decide) -> None:
@@ -967,6 +1161,19 @@ def plan(unit, rep, res, decide) -> None:
         ratio = old / new if new > 1e-6 else None
 
         mode, why = rep.fit, ""
+        if e.squeeze:
+            q = e.squeeze
+            grows = q.fresh if delta > 0 else 1.0
+            e.scale = q.scale * grows
+            e.width, e.push = new * e.scale, 0.0
+            why = "the line is full: its spaces tighten up"
+            if q.scale < 0.999:
+                why += ", its letters by %.0f %%" % ((1 - q.scale) * 100)
+            if grows < 0.999:
+                why += ", the new text is condensed to %.0f %%" % (e.scale * 100)
+            decisions.append((delta, FIT if grows < 0.999 else PUSH, why,
+                              e.scale if grows < 0.999 else None))
+            continue
         if mode not in (EXACT, FIT, PUSH):
             mode, why = decide(delta, ratio, e.gap, e.room, e.em)
         if mode == FIT and ratio is None:
@@ -978,8 +1185,8 @@ def plan(unit, rep, res, decide) -> None:
         if mode == FIT:
             e.x, e.width, e.scale = e.x0, old, ratio
         elif mode == PUSH:
-            e.x = e.x1 - new if e.line.rtl else e.x0
-            e.push = -delta if e.line.rtl else delta
+            e.x = e.x1 - new if e.left else e.x0
+            e.push = -delta if e.left else delta
         else:
             e.x = {"right": e.x1 - new, "center": (e.x0 + e.x1 - new) / 2.0
                    }.get(rep.anchor, e.x0)
@@ -992,7 +1199,7 @@ def plan(unit, rep, res, decide) -> None:
     scales = [d[3] for d in decisions if d[3] is not None]
     if scales:
         res.scaled = round(sum(scales) / len(scales), 4)
-    res.reflow = any(abs(e.push) >= 0.05 for e in edits)
+    res.reflow = any(abs(e.push) >= 0.05 or e.squeeze for e in edits)
     res.overlap_risk = any(m == EXACT and d > 0.05 for d, m, _w, _r in decisions)
     res.compensated = not all(e.aligned for e in edits)
 
@@ -1044,9 +1251,15 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
     """
     cells = edits[0].line.cells
     shift = [0.0] * len(cells)
+    scale: Dict[int, float] = {}              # operator -> scale of its letters
+    blocks: Dict[int, float] = {}             # operator moved as a whole -> by
     removed: Dict[Tuple[int, int], Optional[LineEdit]] = {}
     swapped: Dict[Tuple[int, int], str] = {}
 
+    groups = {id(e.squeeze): [o for o in edits if o.squeeze is e.squeeze]
+              for e in edits if e.squeeze}
+    for group in groups.values():
+        _tighten(cells, group, shift, scale, blocks, busy)
     for e in edits:
         e.carried = sum(o.push for o in edits if o is not e)
         for i in e.followers if e.push else ():
@@ -1064,7 +1277,6 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
 
     moved = {(c.op, c.code): shift[i] for i, c in enumerate(cells) if c.phys is not None}
     start: Dict[int, float] = {}
-    blocks: Dict[int, float] = {}
     for c in cells:
         if c.phys is not None and c.op not in start:
             start[c.op] = c.x0 - unit.ops[c.op].offset_at(c.code) * unit_length(unit.ops[c.op])
@@ -1075,21 +1287,29 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
             if a.op in busy or (a.op in start and a.op not in blocks):
                 continue
             blocks[a.op] = blocks.get(a.op, 0.0) + e.push
-            start[a.op] = a.x0
+    for idx in blocks:
+        start[idx] = _place(unit, _Atom(idx, 0, 0)).x0
     for idx, push in blocks.items():
-        moved.update({(idx, i): push for i in range(len(unit.ops[idx].codes))})
+        op = unit.ops[idx]
+        closer = unit_length(op) * (1.0 - scale.get(idx, 1.0))
+        moved.update({(idx, i): push - op.offset_at(i) * closer
+                      for i in range(len(op.codes))})
 
     for idx in start:
         op = unit.ops[idx]
         keys = [(idx, i) for i in range(len(op.codes))]
-        if not any(k in removed or k in swapped or abs(moved.get(k, 0.0)) > _EPS
-                   for k in keys):
+        tight = scale.get(idx, 1.0)
+        if tight == 1.0 and not any(k in removed or k in swapped
+                                    or abs(moved.get(k, 0.0)) > _EPS for k in keys):
             continue
         k_len = unit_length(op)
         size = op.font.code_len
         out: List = []
         buf = bytearray()
         cursor = want = 0.0
+        th = op.th * tight
+        if tight != 1.0:
+            out.append(item("op", operands=[round(th, 6)], operator="Tz"))
 
         def flush() -> None:
             if buf:
@@ -1101,7 +1321,7 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
             if abs(x - cursor) <= _EPS:
                 return
             flush()
-            unit_adv = op.fsize * op.th / 100000.0
+            unit_adv = op.fsize * th / 100000.0
             n = round((cursor - x) / unit_adv, 5)
             out.append(item("num", value=n))
             cursor -= n * unit_adv
@@ -1115,7 +1335,7 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
                 if e is not None:
                     go_to((e.x + shift[e.lo] - start[idx]) / k_len)
                     flush()
-                    cursor += _write_block(op, e, out, item)
+                    cursor += _write_block(op, e, th, out, item)
                 want += adv
                 continue
             drift = moved.get(key, drift)
@@ -1123,13 +1343,16 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
             if key in swapped:
                 buf += op.font.encode_text(swapped[key])
                 w = op.font.width_of_text(swapped[key]) - op.font.width_of_code(op.codes[i])
-                cursor += adv + w / 1000.0 * op.fsize * op.th / 100.0
+                cursor += adv * tight + w / 1000.0 * op.fsize * th / 100.0
             else:
                 buf += op.data[i * size:(i + 1) * size]
-                cursor += adv
+                cursor += adv * tight
             want += adv
-        go_to(want)
         flush()
+        if tight != 1.0:
+            out.append(item("op", operands=[op.th], operator="Tz"))
+            th = op.th
+        go_to(want)
 
         b = builder_for(op.instr)
         if not b.replace_elem(op.elem, out):
@@ -1140,11 +1363,62 @@ def write_line(unit, edits: Sequence[LineEdit], builder_for, item,
             builder_for(op.actual).drop_actual_text()
 
 
-def _write_block(host, e: LineEdit, out: List, item) -> float:
-    """Emits the new text at the cursor. Returns its advance."""
+def _tighten(cells: List[Cell], group: Sequence[LineEdit], shift: List[float],
+             scale: Dict[int, float], blocks: Dict[int, float], busy: frozenset) -> None:
+    """
+    Places every glyph of a block that has to shrink. It keeps its fixed edge,
+    and each blank and each letter gives up its share from there on.
+    """
+    q, left, around = group[0].squeeze, group[0].left, _around_block(group)
+    owner = {i: e for e in group if not e.aligned for i in range(e.lo, e.hi)}
+    # Counted from the fixed edge, whatever the direction.
+    away = (lambda x0, x1: (-x1, -x0)) if left else (lambda x0, x1: (x0, x1))
+    pos = edge = None
+    knots: List[Tuple[float, float]] = []            # old place -> new place
+    done = set()
+    for i in (reversed(q.cells) if left else q.cells):
+        e = owner.get(i)
+        if e is None:
+            near, far = away(cells[i].x0, cells[i].x1)
+            width = (far - near - q.blanks * _slack(cells[i], group[0].em, around)) * q.scale
+        elif id(e) in done:
+            continue
+        else:
+            done.add(id(e))
+            near, far = away(e.x0, e.x1)
+            width = e.width
+        pos = near if pos is None else pos + (near - edge) * q.scale
+        if e is not None:
+            e.x = -pos - width if left else pos
+        else:
+            drawn = (far - near) * q.scale
+            shift[i] = (-pos - drawn if left else pos) - cells[i].x0
+            if cells[i].phys is not None:
+                scale[cells[i].op] = q.scale
+        knots += [(near, pos), (far, pos + width)]
+        pos, edge = pos + width, far
+
+    knots.sort()
+    for a in around:
+        if a.op in busy or a.op in scale:
+            continue
+        near = away(a.x0, a.x1)[0]
+        old, new = max((k for k in knots if k[0] <= near + 1e-6), default=knots[0])
+        place = new + (near - old) * q.scale
+        drawn = (a.x1 - a.x0) * q.scale
+        blocks[a.op] = (-place - drawn if left else place) - a.x0
+        scale[a.op] = q.scale
+
+
+def _write_block(host, e: LineEdit, th: float, out: List, item) -> float:
+    """
+    Emits the new text at the cursor, and returns its advance. `th` is the
+    horizontal scale in force there, to be restored.
+    """
     total = 0.0
-    if e.scale != 1.0:
-        out.append(item("op", operands=[round(host.th * e.scale, 6)], operator="Tz"))
+    own = host.th * e.scale
+    if abs(own - th) > 1e-9:
+        out.append(item("op", operands=[round(own, 6)], operator="Tz"))
     current = host.font
     for op, text in e.runs:
         if op is None:
@@ -1164,6 +1438,6 @@ def _write_block(host, e: LineEdit, out: List, item) -> float:
     if current is not host.font:
         out.append(item("op", operands=[pikepdf.Name(host.font_key), host.fsize],
                         operator="Tf"))
-    if e.scale != 1.0:
-        out.append(item("op", operands=[host.th], operator="Tz"))
+    if abs(own - th) > 1e-9:
+        out.append(item("op", operands=[round(th, 6)], operator="Tz"))
     return total * e.scale

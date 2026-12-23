@@ -186,6 +186,12 @@ class FontLibrary:
             if e is not None:
                 return e
 
+        # A brand in front of the real name: "InvoiceInter-SemiBold"
+        whole = _norm(_COPY_NUMBER.sub("", raw))
+        for k in sorted(self.by_key, key=len, reverse=True):
+            if len(k) >= 8 and self._key_rank[k] == 3 and whole.endswith(k):
+                return self.by_key[k]
+
         # Prefix match, for a name the generator truncated. We want the
         # *closest* neighbour, so the shortest key that still covers the
         # target — definitely not the longest one, which would add a weight or

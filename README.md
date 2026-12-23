@@ -79,8 +79,13 @@ a word processor would do.
 
 A PDF line is often made of pieces that each have their own position: one per
 font, per word, sometimes per letter. Nothing links them, so the engine moves
-every piece that follows, exponents and symbols included. When the next column
-is too close, the text is condensed instead of being drawn over it.
+every piece that follows, exponents and symbols included.
+
+When a line is full, crushing the new word alone would show. The whole line takes
+its share instead, as a typesetter would do: the spaces tighten first, then every
+letter by a few percent, and only then the new text a little more. A line stops at
+the edge of its own column, and a text aligned on its right edge (an amount, a
+column title) stays aligned there and grows to the left.
 
 ### Hebrew and mixed-direction lines
 
@@ -107,8 +112,8 @@ font** — updating the glyph program, the width array, the CID-to-GID map and t
 is still the same font, just less amputated.
 
 Source fonts are looked up among the system fonts, then in `data/fonts/`: drop a
-`.ttf` there to make it available to every document (Noto Sans Hebrew is a good
-candidate, few servers have it). When only a neighbour is found, it is at least
+`.ttf` there to make it available to every document (Noto Sans Hebrew and Inter,
+the font of Stripe invoices, are good candidates: few servers have them). When only a neighbour is found, it is at least
 one of the same weight.
 
 ### Proof, not promise

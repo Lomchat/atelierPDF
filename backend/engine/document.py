@@ -330,7 +330,7 @@ def space_on_line(unit: ContentUnit, edit: layout.LineEdit, page, geom: PageGeom
 
     cy = (box[1] + box[3]) / 2.0
     others = [w for w in geom.words if w[1] < cy < w[3]]
-    if line.rtl:
+    if edit.left:
         far = edge[0]
         stops = [far - w[2] for w in others if w[2] <= far + 0.5]
         left = min((w[0] for w in geom.words), default=0.0)
@@ -341,14 +341,17 @@ def space_on_line(unit: ContentUnit, edit: layout.LineEdit, page, geom: PageGeom
         margin = geom.right_limit - far
     lo, hi = tail or (edit.x0, edit.x1)
     clear = layout.clearance(unit, line.axis, line.offset, edit.em,
-                             lo if line.rtl else hi, line.rtl)
+                             lo if edit.left else hi, edit.left)
     if clear is not None:
         stops.append(clear)
-    # We stay clear of a neighbour, by a little more than a space.
+    # We stay clear of a neighbour, by twice the width of a space.
     blank = min(stops) if stops else None
-    room = margin if blank is None else blank - 0.35 * edit.em
+    room = margin if blank is None else blank - layout.CLEAR_EM * edit.em
+    column = layout.column_of(unit, line.axis, *layout.ink_extent(edit))
+    if column:
+        room = min(room, lo - column[0] if edit.left else column[1] - hi)
     if tail:
-        near = edit.x0 - tail[1] if line.rtl else tail[0] - edit.x1
+        near = edit.x0 - tail[1] if edit.left else tail[0] - edit.x1
         return max(0.0, near), max(0.0, room)
     return (None if blank is None else max(0.0, blank)), max(0.0, room)
 
@@ -860,52 +863,37 @@ def process(pdf_bytes: bytes, finders: Sequence[Finder],
         target = overrides.get(h.ident, h.target)
         if target and target != h.raw:
             wanted.append((h, target))
-    whole_lines = _whole_lines(wanted, fdoc, geoms)
+    simple = {h.ident: _in_place(h, target, boxes.get(h.ident), fdoc, geoms,
+                                 fits.get(h.ident), anchors.get(h.ident))
+              for h, target in wanted if h.plain is not None and not has_rtl(target)}
+    whole_lines = _whole_lines(wanted, simple, fdoc, geoms)
 
     for h, target in wanted:
-        gap = room = None
-        bbox = boxes.get(h.ident)
         if h.ident in whole_lines:
-            by_unit.setdefault(h.unit.unit_id, []).append(_laid_out(
-                h, target, whole_lines[h.ident], fdoc, geoms, taken.setdefault(h.unit.unit_id, {}),
-                fits.get(h.ident, AUTO), anchors.get(h.ident)))
-            continue
-        if bbox and h.unit.page_number in geoms:
-            _g, room = geoms[h.unit.page_number].measure(bbox)
-            try:
-                gap = gap_to_next_glyph(h.unit, h.plain[1], fdoc[h.unit.page_number], bbox)
-                # A different content run/column can be the next obstacle.
-                if _g is not None:
-                    gap = _g if gap is None else min(gap, _g)
-            except Exception:
-                gap = _g
-        auto_anchor = "left"
-        auto_fit = AUTO
-        if bbox and gap is None and h.unit.page_number in geoms:
-            geom = geoms[h.unit.page_number]
-            # Right-aligned labels at the page edge must expand to the left.
-            # Only use this when the available line to the left is empty.
-            cy = (bbox[1] + bbox[3]) / 2
-            preceding = [w for w in geom.words if w[1] < cy < w[3] and w[2] < bbox[0] - 1]
-            if not preceding and bbox[0] > geom.page_width * .65 and abs(bbox[2] - geom.right_limit) < 6:
-                auto_anchor, auto_fit = "right", EXACT
-        chosen_anchors[h.ident] = anchors.get(h.ident, auto_anchor)
-        by_unit.setdefault(h.unit.unit_id, []).append(Replacement(
-            unit_id=h.unit.unit_id, start=h.plain[0], end=h.plain[1], new_text=target,
-            anchor=anchors.get(h.ident, auto_anchor), fit=fits.get(h.ident, auto_fit),
-            ident=h.ident, gap_after=gap, room=room))
+            rep = _laid_out(h, target, whole_lines[h.ident], fdoc, geoms,
+                            taken.setdefault(h.unit.unit_id, {}),
+                            fits.get(h.ident, AUTO), anchors.get(h.ident))
+        else:
+            rep = simple[h.ident]
+            chosen_anchors[h.ident] = rep.anchor
+        by_unit.setdefault(h.unit.unit_id, []).append(rep)
 
     unit_by_id = {u.unit_id: u for u in units}
-    for uid, per_line in taken.items():
-        for edits in per_line.values():
-            layout.share_room(unit_by_id[uid], edits)
 
+    def settle_lines() -> None:
+        for uid, per_line in taken.items():
+            for edits in per_line.values():
+                layout.share_room(unit_by_id[uid], edits)
+
+    settle_lines()
     page_of_unit = {u.unit_id: u.page_number for u in units}
 
     repairs: List[dict] = []
     if auto_repair and not dry_run:
         repairs = _repair_pass(pdf, unit_by_id, by_unit, font_cache,
                                font_library, extra_font_paths)
+        if repairs:
+            settle_lines()        # the width of the added glyphs is now known
 
     if dry_run:
         results = []
@@ -1112,8 +1100,50 @@ def _summarize(results, repairs, verification, pdf_bytes, touched=None) -> Outco
     )
 
 
-def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], fdoc, geoms
-                 ) -> Dict[str, Tuple[List[layout.LineEdit], Optional[str]]]:
+def _in_place(h: _Hit, target: str, bbox: Optional[Sequence[float]], fdoc, geoms,
+              fit: Optional[str], anchor: Optional[str]) -> Replacement:
+    """A replacement left to surgery.py: the string is edited where it stands."""
+    pno = h.unit.page_number
+    gap = room = None
+    auto_anchor, auto_fit = "left", AUTO
+    if bbox and pno in geoms:
+        geom = geoms[pno]
+        gap, room = geom.measure(bbox)
+        try:
+            # A different content run/column can be the next obstacle.
+            glyph = gap_to_next_glyph(h.unit, h.plain[1], fdoc[pno], bbox)
+            if glyph is not None:
+                gap = glyph if gap is None else min(gap, glyph)
+        except Exception:
+            pass
+        if gap is None:
+            # Right-aligned labels at the page edge must expand to the left.
+            # Only use this when the available line to the left is empty.
+            cy = (bbox[1] + bbox[3]) / 2
+            preceding = [w for w in geom.words if w[1] < cy < w[3] and w[2] < bbox[0] - 1]
+            if not preceding and bbox[0] > geom.page_width * .65 \
+                    and abs(bbox[2] - geom.right_limit) < 6:
+                auto_anchor, auto_fit = "right", EXACT
+    return Replacement(
+        unit_id=h.unit.unit_id, start=h.plain[0], end=h.plain[1], new_text=target,
+        anchor=anchor or auto_anchor, fit=fit or auto_fit,
+        ident=h.ident, gap_after=gap, room=room)
+
+
+def _falls_short(h: _Hit, rep: Replacement) -> bool:
+    """Would surgery.py condense the text, or refuse it for want of a space?"""
+    res = plan_replacement(h.unit, rep)
+    if not res.ok and all(c.isspace() for c in res.missing_glyphs):
+        # A blank needs no glyph when the line is laid out: it is a distance.
+        return True
+    if res.strategy == ALIGNE or rep.fit != AUTO:
+        return False
+    return (res.scaled is not None and res.scaled < 0.97) \
+        or layout.hangs_right(h.unit, *h.plain)
+
+
+def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], simple: Dict[str, Replacement],
+                 fdoc, geoms) -> Dict[str, Tuple[List[layout.LineEdit], Optional[str]]]:
     """
     Which replacements need their line laid out again, and what they become.
 
@@ -1149,7 +1179,11 @@ def _whole_lines(wanted: Sequence[Tuple[_Hit, str]], fdoc, geoms
                 stack.extend(fresh)
 
         forced = any(h.plain is None or has_rtl(target) for h, target in group)
-        if not forced and not any(_cut_off(h, fdoc, geoms) for h, _t in group):
+        # Several replacements on a line share its room, which takes a view of
+        # the whole; one alone can often be made where it stands.
+        if not forced and len(group) == 1 and not (
+                _cut_off(group[0][0], fdoc, geoms)
+                or _falls_short(group[0][0], simple[group[0][0].ident])):
             continue
         made = {h.ident: layout.make_edits(h.unit, h.start, h.end, target)
                 for h, target in group}
@@ -1195,13 +1229,35 @@ def _laid_out(h: _Hit, target: str, made, fdoc, geoms, taken, fit: str,
                    "the same place")
     pno = h.unit.page_number
     for e in edits:
+        e.auto = fit == AUTO
         if pno in geoms:
-            e.gap, e.room = space_on_line(h.unit, e, fdoc[pno], geoms[pno])
-    hangs_right = bool(edits) and edits[0].line.rtl
+            _choose_side(h.unit, e, fdoc[pno], geoms[pno])
+    hangs_right = bool(edits) and edits[0].left
     return Replacement(
         unit_id=h.unit.unit_id, start=0, end=0, new_text=target, old_text=h.raw,
         anchor=anchor or ("right" if hangs_right else "left"), fit=fit,
         ident=h.ident, edits=edits, refusal=refusal)
+
+
+def _choose_side(unit: ContentUnit, e: layout.LineEdit, page, geom: PageGeometry) -> None:
+    """Which way a replacement grows, and how far it can."""
+    e.near, e.free = space_on_line(unit, e, page, geom)
+    if e.line.rtl:
+        return
+    lo, hi = layout.ink_extent(e)
+    short = hi - lo < 0.4 * max(1.0, geom.right_limit - min((w[0] for w in geom.words),
+                                                            default=0.0))
+    if not short:
+        return
+    # A text hangs from its right edge when others end there too, or when it is
+    # stuck against something on that side with all the room on the other.
+    layout.turn(e)
+    near, free = space_on_line(unit, e, page, geom)
+    if layout.flush_right(unit, e.line.axis, e.line.offset, lo, hi) \
+            or (e.free < 1.5 * e.em and free > max(3.0 * e.em, e.free)):
+        e.near, e.free = near, free
+    else:
+        layout.turn(e)
 
 
 def _to_repair(u, rep, r: ReplacementResult) -> List[Tuple[FontInfo, set]]:

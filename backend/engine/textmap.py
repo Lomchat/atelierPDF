@@ -178,6 +178,8 @@ class ContentUnit:
     palette: Optional[List[int]] = None     # see layout._palette
     atoms: Optional[list] = None            # see layout._around
     rows: Optional[dict] = None             # see layout.row_of
+    extents: Optional[list] = None          # see layout.flush_right
+    columns: Optional[list] = None          # see layout.column_of
 
 
 def _to_bytes(obj) -> bytes:
@@ -518,7 +520,13 @@ class ContentWalker:
                     sm = spoken.matrix
                     across = max(across, abs((start[0] - sm[4]) * b
                                              - (start[1] - sm[5]) * a) / length)
-                if same_direction and across < max(0.1, em * 0.04) and -em * .15 <= along <= em * .7:
+                # Scanned pages end every word with a space, on which the next
+                # one encroaches.
+                spare = 0.0
+                if previous.text.endswith(" "):
+                    spare = previous.code_advance(len(previous.codes) - 1) * length
+                if same_direction and across < max(0.1, em * 0.04) \
+                        and -em * .15 - spare <= along <= em * .7:
                     unit.text = unit.text[:-1]
                     unit.char_refs.pop()
                     if along > em * .18 and unit.text and not unit.text[-1].isspace() and not sop.text[:1].isspace():

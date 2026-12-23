@@ -110,7 +110,8 @@ def drawn(raw):
     with fitz.open(stream=raw, filetype='pdf') as doc:
         glyphs = sorted((c[2][0], c[3], chr(c[0])) for s in doc[0].get_texttrace() for c in s['chars'])
     text = ''.join(g[2] for g in glyphs)
-    return text, [a[2] + b[2] for a, b in zip(glyphs, glyphs[1:]) if a[1][2] > b[1][0] + 1]
+    return text, [a[2] + b[2] for a, b in zip(glyphs, glyphs[1:])
+                  if a[1][2] > b[1][0] + 1 and a[2] != ' ' and b[2] != ' ']
 
 
 @pytest.mark.parametrize('rules, expected', [
@@ -197,3 +198,55 @@ def test_accent_drawn_on_its_own_does_not_cut_the_line():
         start = {chr(c[0]): c[2][0] for s in doc[0].get_texttrace() for c in s['chars']}
     assert start['G'] == pytest.approx(x - width('G') + shift, abs=0.1)
     assert start['\u00b4'] == pytest.approx(x + 1.3 + shift, abs=0.1)
+
+
+PARAGRAPH = ['the end of the first line of the text is right here now and',
+             'it goes on with some more words that fill the whole of it']
+
+
+def paragraph(lines=PARAGRAPH, width=300.0):
+    """Justified text: every line ends at the same place, by its spaces."""
+    doc = fitz.open(); page = doc.new_page()
+    for n, line in enumerate(lines * 2):
+        words = line.split()
+        x = 72.0
+        gap = (width - sum(fitz.get_text_length(w, fontsize=11) for w in words)) / (len(words) - 1)
+        for w in words:
+            page.insert_text((x, 100 + 14 * n), w + ' ', fontsize=11)
+            x += fitz.get_text_length(w, fontsize=11) + gap
+    return doc.tobytes()
+
+
+def test_a_full_line_tightens_up_instead_of_crushing_the_new_words():
+    raw = paragraph()
+    result = process(raw, [Finder(id='a', query='the', replace='these', whole_word=True),
+                           Finder(id='b', query='of', replace='out of', whole_word=True)])
+    assert result.refused == 0 and not result.overlaps
+    assert result.verification['acceptable']
+    assert min(r['scaled'] or 1 for r in result.results) > 0.75       # it used to be 0.35
+    with fitz.open(stream=result.pdf_bytes, filetype='pdf') as doc:
+        assert max(w[2] for w in doc[0].get_text('words')) < 72 + 300 + 1.5
+
+
+def test_an_amount_stays_flush_with_its_column():
+    end = 500
+    amounts = ['100.00', '1,250.00', '75.00', '20.00']
+    raw = make_pdf([(72, 100 + 20 * n, 'Item', False) for n in range(4)]
+                   + [(end - fitz.get_text_length(a, fontsize=11), 100 + 20 * n, a, False)
+                      for n, a in enumerate(amounts)])
+    result = process(raw, [Finder(id='a', query='100.00', replace='12,100.00')])
+    assert result.applied == 1 and result.verification['severity'] == 'exact'
+    with fitz.open(stream=result.pdf_bytes, filetype='pdf') as doc:
+        ends = {w[4]: w[2] for w in doc[0].get_text('words')}
+    assert ends['12,100.00'] == pytest.approx(ends['1,250.00'], abs=0.1)
+
+
+def test_a_space_needs_no_glyph():
+    # The embedded font has no space: the blank is written as a distance.
+    with fitz.open() as doc:
+        doc.new_page().insert_htmlbox(fitz.Rect(40, 40, 400, 100), '<p>untold</p>')
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    result = process(raw, [Finder(id='a', query='untold', replace='not told')])
+    assert result.applied == 1 and result.verification['acceptable']
+    assert text_of(result.pdf_bytes).split() == ['not', 'told']
